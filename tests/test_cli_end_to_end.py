@@ -54,8 +54,9 @@ def test_cli_full_demo_compare_rerank_guardrails_and_trace_summary(monkeypatch, 
     assert "Context Precision" in cmp_out
     assert "Reranked" in cmp_out
 
-    # Trace summary reports collected spans
+    # Trace summary reports collected spans including blocked direct-injection trace
     assert main(["trace-summary"]) == 0
     tr_out = capsys.readouterr().out
     assert "total_traces" in tr_out.lower() or "traces" in tr_out.lower()
+    assert "blocked=1" in tr_out
     assert "retrieve_stage1" in tr_out

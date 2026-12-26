@@ -76,7 +76,10 @@ class SpanTracer:
         try:
             yield ctx
         except Exception as exc:
-            ctx.set_result(status="error", error_type=type(exc).__name__)
+            if ctx.status == "ok":
+                ctx.set_result(status="error", error_type=type(exc).__name__)
+            else:
+                ctx.metadata.setdefault("error_type", type(exc).__name__)
             raise
         finally:
             record = ctx.to_dict()
