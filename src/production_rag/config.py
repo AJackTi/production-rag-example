@@ -11,6 +11,7 @@ from urllib.parse import urlparse
 from dotenv import dotenv_values
 
 _VALID_PROVIDERS = frozenset({"fake", "ollama", "openai"})
+DEFAULT_CROSS_ENCODER_MODEL = "cross-encoder/ms-marco-MiniLM-L-6-v2"
 _VALID_RERANKERS = frozenset({"none", "lexical", "ollama", "cross-encoder"})
 
 
@@ -43,6 +44,8 @@ class Settings:
     index_dir: Path = Path(".index")
     traces_file: Path = Path("traces/rag_traces.jsonl")
     reranker: str = "lexical"
+    cross_encoder_model: str = DEFAULT_CROSS_ENCODER_MODEL
+    temperature: float = 0.1
     top_k_retrieve: int = 8
     top_k_final: int = 3
     timeout_seconds: float = 60.0
@@ -64,6 +67,8 @@ class Settings:
             raise ConfigError(f"Invalid RAG_TOP_K_RETRIEVE={self.top_k_retrieve}. Must be > 0.")
         if self.top_k_final <= 0:
             raise ConfigError(f"Invalid RAG_TOP_K_FINAL={self.top_k_final}. Must be > 0.")
+        if not math.isfinite(self.temperature) or not 0.0 <= self.temperature <= 2.0:
+            raise ConfigError(f"Invalid RAG_TEMPERATURE={self.temperature!r}. Must be between 0 and 2.")
         if not math.isfinite(self.timeout_seconds) or self.timeout_seconds <= 0:
             raise ConfigError(f"Invalid RAG_TIMEOUT_SECONDS={self.timeout_seconds!r}. Must be finite > 0.")
         object.__setattr__(self, "ollama_base_url", _validate_url(self.ollama_base_url, "OLLAMA_BASE_URL"))
@@ -87,7 +92,7 @@ def _parse_int(env: dict[str, str], name: str, default: int) -> int:
         raise ConfigError(f"Invalid integer for {name}={raw!r}.") from exc
 
 
-def _parse_float(env: dict[str, str], name: str, default: float) -> float:
+def _parse_float(env: dict[str, str], name: str, default: float, *, allow_zero: bool = False) -> float:
     raw = _get(env, name)
     if not raw:
         return default
@@ -95,8 +100,8 @@ def _parse_float(env: dict[str, str], name: str, default: float) -> float:
         val = float(raw)
     except ValueError as exc:
         raise ConfigError(f"Invalid float for {name}={raw!r}.") from exc
-    if not math.isfinite(val) or val <= 0:
-        raise ConfigError(f"Invalid {name}={raw!r}. Must be finite > 0.")
+    if not math.isfinite(val) or val < 0 or (val == 0 and not allow_zero):
+        raise ConfigError(f"Invalid {name}={raw!r}. Must be finite {'>=' if allow_zero else '>'} 0.")
     return val
 
 
@@ -125,6 +130,8 @@ def load_settings(env_file: Path | None = None) -> Settings:
         index_dir=Path(_get(merged, "RAG_INDEX_DIR") or ".index"),
         traces_file=Path(_get(merged, "RAG_TRACES_FILE") or "traces/rag_traces.jsonl"),
         reranker=(_get(merged, "RAG_RERANKER", "lexical") or "lexical").lower(),
+        cross_encoder_model=_get(merged, "RAG_CROSS_ENCODER_MODEL") or DEFAULT_CROSS_ENCODER_MODEL,
+        temperature=_parse_float(merged, "RAG_TEMPERATURE", 0.1, allow_zero=True),
         top_k_retrieve=_parse_int(merged, "RAG_TOP_K_RETRIEVE", 8),
         top_k_final=_parse_int(merged, "RAG_TOP_K_FINAL", 3),
         timeout_seconds=_parse_float(merged, "RAG_TIMEOUT_SECONDS", 60.0),

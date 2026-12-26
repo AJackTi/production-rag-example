@@ -13,7 +13,7 @@ import httpx
 from production_rag.config import Settings
 
 _TOKEN_RE = re.compile(r"[\w]+(?:[.-][\w]+)*", re.UNICODE)
-_CITE_STRIP_RE = re.compile(r"\[[a-zA-Z0-9_.-]+#\d+\]")
+_CITE_STRIP_RE = re.compile(r"\[[^\[\]\n]*#\d+\s*\]")
 _STOPWORDS = frozenset(
     {
         "the", "and", "for", "with", "that", "this", "from", "are", "was", "were",
@@ -127,7 +127,13 @@ def _ollama_judge(
         with httpx.Client(base_url=settings.ollama_base_url, timeout=settings.timeout_seconds) as client:
             resp = client.post(
                 "/api/generate",
-                json={"model": settings.chat_model, "prompt": prompt, "stream": False, "format": "json"},
+                json={
+                    "model": settings.chat_model,
+                    "prompt": prompt,
+                    "stream": False,
+                    "format": "json",
+                    "options": {"temperature": 0},
+                },
             )
             resp.raise_for_status()
             body = resp.json()
