@@ -24,9 +24,9 @@ User Query
 | Pillar | What You Practice | Where in Code |
 |---|---|---|
 | **1. Two-Stage Reranking** | Retrieve wide (`top_k=8` Hybrid RRF), sanitize candidates, then precision-rerank to `top_k=3` using `lexical` (minimum sliding-window proximity), `ollama` pointwise LLM scoring, or HuggingFace `cross-encoder`. | `src/production_rag/rerank.py` |
-| **2. 4-Metric RAGAS Evaluation** | Benchmark **Context Precision**, **Context Recall**, **Faithfulness**, **Answer Relevancy**, **Hit@1**, and **MRR** comparing Stage-1 Baseline vs Stage-2 Reranked (with optional `--llm-judge`). | `src/production_rag/evaluator.py` |
+| **2. 4-Metric RAGAS Evaluation** | Benchmark **Context Precision**, **Context Recall**, **Faithfulness**, **Answer Relevancy**, **Hit@1**, and **MRR** comparing Stage-1 Baseline vs Stage-2 Reranked. Faithfulness and Relevancy are lexical proxies (token overlap) by default; `--llm-judge` scores them with an Ollama model. | `src/production_rag/evaluator.py` |
 | **3. Observability & Span Tracing** | Measure exact per-stage latency (`guardrail_input`, `retrieve_stage1`, `guardrail_context`, `rerank_stage2`, `generate`, `guardrail_output`) with nearest-rank `p50/p95` summaries and optional Langfuse ingestion. | `src/production_rag/tracing.py` |
-| **4. Defense-in-Depth Guardrails** | Fail-closed direct prompt-injection block, PII/secret redaction (`sk-proj-*`, `pk-lf-*`, `sk-lf-*`, SSN, cards) before tracing, **indirect prompt-injection stripping** tested against `data/docs/vendor_memo.md`, and fail-closed grounded citations. | `src/production_rag/guardrails.py` |
+| **4. Defense-in-Depth Guardrails** | Fail-closed direct prompt-injection block, PII/secret redaction (`sk-proj-*`, `pk-lf-*`, `sk-lf-*`, SSN, Vietnamese ID numbers, 16-digit and Amex cards) before tracing, **indirect prompt-injection stripping** tested against `data/docs/vendor_memo.md`, and fail-closed grounded citations. | `src/production_rag/guardrails.py` |
 
 ---
 
@@ -74,7 +74,7 @@ RAG_PROVIDER=ollama RAG_DOCS_DIR=data/docs_vi RAG_EMBED_MODEL=bge-m3 .venv/bin/p
 RAG_PROVIDER=ollama RAG_DOCS_DIR=data/docs_vi RAG_EMBED_MODEL=bge-m3 .venv/bin/python -m production_rag compare-rerank --eval-file data/eval_set_vi.json --reranker lexical --llm-judge
 ```
 
-*(Optional HuggingFace Cross-Encoder: `pip install -e ".[rerank]"` then pass `--reranker cross-encoder`. The default `ms-marco-MiniLM-L-6-v2` mainly targets English; for Vietnamese set `RAG_CROSS_ENCODER_MODEL=BAAI/bge-reranker-v2-m3`. For Ollama pointwise LLM reranking, pass `--reranker ollama`.)*
+*(Optional HuggingFace Cross-Encoder: `.venv/bin/pip install -e ".[rerank]"` then pass `--reranker cross-encoder`. The default `ms-marco-MiniLM-L-6-v2` mainly targets English; for Vietnamese set `RAG_CROSS_ENCODER_MODEL=BAAI/bge-reranker-v2-m3`. For Ollama pointwise LLM reranking, pass `--reranker ollama`; it uses `RAG_RERANK_MODEL`, by default the chat model, or `qwen2.5:3b` when `RAG_PROVIDER=openai`. If any candidate cannot be scored, all candidates keep their stage-1 order, a warning is logged, and the result is labelled `stage1 (ollama rerank failed)`.)*
 
 ### Option B — OpenAI (auto-defaults to `gpt-4o-mini` + `text-embedding-3-small`)
 ```dotenv
@@ -100,13 +100,16 @@ LANGFUSE_SECRET_KEY=sk-lf-...
 make test
 ```
 
-* Zero `pickle`: hybrid dense + BM25 index is persisted as atomic UTF-8 JSON (`.index/hybrid_index.json`), validating provider/model compatibility on load.
+* Zero `pickle`: hybrid dense + BM25 index is persisted as atomic UTF-8 JSON (`.index/hybrid_index.json`), validating provider, model and `RAG_DOCS_DIR` on load. The index holds one corpus at a time, so run `make ingest` again after `make demo-vi` or after changing `RAG_DOCS_DIR`. **Indexes built by earlier versions must also be rebuilt.**
+* Chunk IDs come from the relative path (`eu/Refund Policy.md` → `[eu/refund-policy#1]`), cleaned so that they are unique and can always be cited.
 * Strict path-containment, hidden-target, disallowed-extension, broken-symlink, and circular-symlink guards when loading `data/docs/`.
 * Full-query PII/secret masking runs *before* slicing `query_preview` in JSONL traces and Langfuse payloads; secrets remain blank in `.env.example`, excluded from `repr(Settings)`, and masked in provider errors and outputs.
-* BM25 indexes unigrams **and** bigrams, so Vietnamese compounds such as "bảo hiểm" match as a unit. **Indexes built before this change must be rebuilt with `ingest`.**
+* BM25 indexes unigrams **and** bigrams, so Vietnamese compounds such as "bảo hiểm" match as a unit.
 * `RAG_TEMPERATURE` (default `0.1`) controls answer generation; the LLM judge and Ollama reranker always run at `0`.
 * The prompt lists the chunk IDs the model may cite and asks for `NOT_FOUND` when the context has no answer; that reply, and any reply without a valid citation or without content, becomes a refusal. IDs that differ only in letter case are accepted.
-* **Guardrail limits:** injection and PII checks are regex-based. They ignore case, Vietnamese diacritics and zero-width characters, but paraphrases, other languages and encoded payloads can still get through, and a document line that merely quotes an attack phrase is dropped. Phone numbers and emails are not masked. Add a dedicated classifier and PII detector before real use.
+* **Metric limits:** without `--llm-judge`, Faithfulness and Relevancy only measure shared tokens. "Must not be reported" scores as faithful to "must be reported". The judge needs `RAG_PROVIDER=ollama`; if it fails, the lexical score is used and a warning is logged.
+* Offline mode (`RAG_PROVIDER=fake`) quotes the top chunk, and refuses when the retrieved chunks cover less than 45% of the question's key terms. That threshold is tuned on the two bundled corpora only.
+* **Guardrail limits:** injection and PII checks are regex-based. They ignore case, Vietnamese diacritics and zero-width characters, and the injection check also ignores Markdown emphasis, but paraphrases, other languages and encoded payloads can still get through, and a document line that merely quotes an attack phrase is dropped. Phone numbers, emails and other card lengths are not masked. Documents are masked when retrieved, not when indexed, so the index file and the embedding provider receive the original text. Add a dedicated classifier and PII detector before real use.
 
 ---
 

@@ -45,11 +45,16 @@ def _build_parser() -> argparse.ArgumentParser:
 
 def _run_compare(settings: Settings, eval_file: Path, reranker: str, use_llm_judge: bool) -> int:
     rows = json.loads(eval_file.read_text(encoding="utf-8"))
+    if use_llm_judge and settings.provider != "ollama":
+        print("Warning: --llm-judge needs RAG_PROVIDER=ollama; using lexical scores instead.", file=sys.stderr)
+        use_llm_judge = False
     base_scores = []
     rerank_scores = []
+    rerank_fallbacks = 0
     for item in rows:
         b_res = run_production_rag(item["question"], settings, reranker_override="none")
         r_res = run_production_rag(item["question"], settings, reranker_override=reranker)
+        rerank_fallbacks += r_res.reranker_used != reranker
         base_scores.append(
             evaluate_single_turn(
                 question=item["question"],
@@ -75,7 +80,13 @@ def _run_compare(settings: Settings, eval_file: Path, reranker: str, use_llm_jud
 
     b_agg = aggregate_results(base_scores)
     r_agg = aggregate_results(rerank_scores)
-    print(f"Evaluation Set: {eval_file} ({len(rows)} questions) | Provider={settings.provider} | Reranker={reranker}\n")
+    print(
+        f"Evaluation Set: {eval_file} ({len(rows)} questions) | Provider={settings.provider} "
+        f"| Reranker={reranker} "
+        f"| Faithfulness/Relevancy={'LLM judge' if use_llm_judge else 'lexical overlap'}\n"
+    )
+    if rerank_fallbacks:
+        print(f"Reranker failed on {rerank_fallbacks} question(s); those rows use stage-1 order.\n")
     print("| Metric            | Baseline (Stage-1) | Reranked (Stage-2) | Delta   |")
     print("|-------------------|-------------------:|-------------------:|--------:|")
     for label, key in [

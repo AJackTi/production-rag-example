@@ -126,7 +126,7 @@ class SpanTracer:
                 json=payload,
                 timeout=3.0,
             )
-        except httpx.HTTPError:
+        except (httpx.HTTPError, httpx.InvalidURL):
             pass  # Observability export must never break user answers
 
 

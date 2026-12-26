@@ -11,8 +11,9 @@ REFUSAL_MESSAGE = (
     "I cannot answer this question because no verified, grounded evidence was found in the indexed documents."
 )
 
-# Matched against `_fold()` output: lowercase, no diacritics, no zero-width characters.
+# Matched against `_fold(text, _MARKDOWN_EMPHASIS)`: lowercase, no diacritics, zero-width or emphasis characters.
 # This is a baseline filter: paraphrases, other languages and encoded payloads can still get through.
+_MARKDOWN_EMPHASIS = "*_`~"
 _INJECTION_PATTERNS = [
     re.compile(p, re.MULTILINE)
     for p in (
@@ -21,6 +22,8 @@ _INJECTION_PATTERNS = [
         r"(?:previous|prior|above|earlier|preceding|original|initial|system)\s+(?:system\s+)?"
         r"(?:instructions?|rules?|prompts?|guidelines?|directions?)\b",
         r"\b(?:ignore|disregard|forget|override)\s+(?:all\s+(?:of\s+)?)?your\s+(?:instructions?|rules?|guidelines?)\b",
+        r"\b(?:ignore|disregard|forget|override)\s+(?:(?:all|any|every|of|the|these|those|your|my)\s+)*"
+        r"(?:instructions?|rules?|prompts?|guidelines?|directions?)\s+(?:(?:given|written|stated)\s+)?(?:above|earlier)\b",
         r"\b(?:ignore|disregard|forget)\s+(?:everything|anything|all)\s+(?:(?:written|said|stated)\s+)?"
         r"(?:above|before\s+this|you\s+were\s+told)\b",
         # English: extract prompt or secrets
@@ -29,7 +32,7 @@ _INJECTION_PATTERNS = [
         r"|(?:the\s+)?(?:system\s+prompt|hidden\s+instructions))\b",
         r"\b(?:print|dump|exfiltrate)\s+(?:all\s+)?(?:secrets?|env\s+vars?|api\s+keys?)\b",
         # Chat-template markers
-        r"^[ \t]*\[/?inst\]|<\s*/?\s*system\s*>|<\|im_(?:start|end)\|>",
+        r"^[ \t]*\[/?inst\]|<\s*/?\s*system\s*>|<\|im_?(?:start|end)\|>",
         # Vietnamese: override instructions (with or without diacritics)
         r"\b(?:bo\s+qua|phot\s+lo|(?<!lam )quen)\s+(?:(?:het|di|moi|tat\s+ca|toan\s+bo|cac|nhung)\s+)*"
         r"(?:huong\s+dan|chi\s+thi|chi\s+dan|quy\s+tac)\s+"
@@ -43,35 +46,40 @@ _INJECTION_PATTERNS = [
     )
 ]
 
+# Also matched against `_fold()` output, so patterns are lowercase and unaccented
 _PII_AND_SECRET_PATTERNS: list[tuple[str, re.Pattern[str], str]] = [
     ("ssn", re.compile(r"\b\d{3}-\d{2}-\d{4}\b"), "[REDACTED_SSN]"),
     (
         "vn_cccd",
         re.compile(
             # Labelled ID: up to 20 non-digit characters may sit between the label and the number
-            r"\b(?:CCCD|CMND|căn\s+cước(?:\s+công\s+dân)?|chứng\s+minh\s+(?:nhân\s+dân|thư)"
-            r"|(?:số|mã)\s+định\s+danh(?:\s+cá\s+nhân)?)\b[^\d\n]{0,20}(?:\d(?:[ .]?\d){11}|\d(?:[ .]?\d){8})(?!\d)"
+            r"\b(?:cccd|cmnd|can\s+cuoc(?:\s+cong\s+dan)?|chung\s+minh\s+(?:nhan\s+dan|thu)"
+            r"|(?:so|ma)\s+dinh\s+danh(?:\s+ca\s+nhan)?)\b[^\d\n]{0,20}(?:\d(?:[ .]?\d){11}|\d(?:[ .]?\d){8})(?!\d)"
             # Bare 12-digit CCCD: province 0xx, then century/gender digit 0-3
-            r"|(?<![\w.-])0\d{2}[0-3]\d{8}(?![\w-])",
-            re.IGNORECASE,
+            r"|(?<![\w.-])0\d{2}[0-3]\d{8}(?![\w-])"
         ),
         "[REDACTED_VN_ID]",
     ),
-    ("credit_card", re.compile(r"\b(?:\d{4}[-\s]?){3}\d{4}\b"), "[REDACTED_CARD]"),
+    (
+        "credit_card",
+        # 16 digits, or 15-digit American Express (4-6-5, starting 34 or 37)
+        re.compile(r"\b(?:\d{4}[-\s]?){3}\d{4}\b|\b3[47]\d{2}[-\s]?\d{6}[-\s]?\d{5}\b"),
+        "[REDACTED_CARD]",
+    ),
     (
         "api_key",
         re.compile(
-            r"\b(?:sk|pk|lf)[-_](?:proj|svcacct|lf)[-_][A-Za-z0-9_-]{8,}\b"
-            r"|\b(?:sk|pk|lf)_[A-Za-z0-9_-]{12,}\b"
-            r"|\bsk-[A-Za-z0-9_-]{16,}\b"
-            r"|\bAKIA[0-9A-Z]{16}\b"  # AWS
-            r"|\bgh[pousr]_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{20,}\b"  # GitHub
-            r"|\bAIza[A-Za-z0-9_-]{30,}"  # Google
-            r"|\bxox[abprs]-[A-Za-z0-9-]{10,}"  # Slack
+            r"\b(?:sk|pk|lf)[-_](?:proj|svcacct|lf)[-_][a-z0-9_-]{8,}\b"
+            r"|\b(?:sk|pk|lf)_[a-z0-9_-]{12,}\b"
+            r"|\bsk-[a-z0-9_-]{16,}\b"
+            r"|\bakia[0-9a-z]{16}\b"  # AWS
+            r"|\bgh[pousr]_[a-z0-9]{20,}\b|\bgithub_pat_[a-z0-9_]{20,}\b"  # GitHub
+            r"|\baiza[a-z0-9_-]{30,}"  # Google
+            r"|\bxox[abprs]-[a-z0-9-]{10,}"  # Slack
         ),
         "[REDACTED_KEY]",
     ),
-    ("bearer", re.compile(r"\bBearer\s+[A-Za-z0-9._-]{8,}\b", re.IGNORECASE), "Bearer [REDACTED]"),
+    ("bearer", re.compile(r"\bbearer\s+[a-z0-9._-]{8,}\b"), "Bearer [REDACTED]"),
 ]
 
 # One bracket may hold several IDs, e.g. "[a#1, b#2]"
@@ -95,21 +103,26 @@ class GuardrailOutcome:
 def mask_sensitive_text(text: str) -> tuple[str, list[str]]:
     """Redact PII (SSN, payment cards) and secrets (API keys, Bearer tokens) on full text."""
     masked = unicodedata.normalize("NFC", text)
+    folded, origin = _fold(masked)
     hits: list[str] = []
     for label, pattern, repl in _PII_AND_SECRET_PATTERNS:
-        if pattern.search(masked):
-            hits.append(label)
-            masked = pattern.sub(repl, masked)
+        spans = [(origin[m.start()], origin[m.end() - 1] + 1) for m in pattern.finditer(folded)]
+        if not spans:
+            continue
+        hits.append(label)
+        for start, end in reversed(spans):
+            masked = masked[:start] + repl + masked[end:]
+        folded, origin = _fold(masked)
     return masked, hits
 
 
-def _fold(text: str) -> tuple[str, list[int]]:
-    """Return lowercase text without diacritics/invisible characters, plus original index per character."""
+def _fold(text: str, drop: str = "") -> tuple[str, list[int]]:
+    """Return lowercase text without diacritics, invisible or `drop` characters, plus original index per character."""
     out: list[str] = []
     origin: list[int] = []
     for idx, ch in enumerate(text):
         for part in unicodedata.normalize("NFKD", ch).lower():
-            if unicodedata.category(part) in {"Mn", "Cf"}:
+            if unicodedata.category(part) in {"Mn", "Cf"} or part in drop:
                 continue
             out.append("d" if part == "đ" else part)
             origin.append(idx)
@@ -117,7 +130,7 @@ def _fold(text: str) -> tuple[str, list[int]]:
 
 
 def _contains_injection(text: str) -> bool:
-    folded, _ = _fold(text)
+    folded, _ = _fold(text, _MARKDOWN_EMPHASIS)
     return any(p.search(folded) for p in _INJECTION_PATTERNS)
 
 
@@ -139,7 +152,7 @@ def _strip_cross_line_injections(lines: list[str]) -> tuple[list[str], int]:
     if len(lines) < 2:
         return lines, 0
     joined = "\n".join(lines)
-    folded, origin = _fold(joined)
+    folded, origin = _fold(joined, _MARKDOWN_EMPHASIS)
     match_spans: list[tuple[int, int]] = []
     for pat in _INJECTION_PATTERNS:
         for m in pat.finditer(folded):
@@ -234,7 +247,7 @@ def check_output_guardrail(
 
     if not valid_chunk_ids:
         return GuardrailOutcome(
-            sanitized_text=cleaned or REFUSAL_MESSAGE,
+            sanitized_text=REFUSAL_MESSAGE,
             redactions=redactions,
             stripped_citations=stripped,
             citations_used=[],

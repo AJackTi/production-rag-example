@@ -1,8 +1,13 @@
-"""RAGAS-style 4-metric RAG evaluation: Context Precision, Context Recall, Faithfulness, Relevancy."""
+"""RAGAS-style 4-metric RAG evaluation: Context Precision, Context Recall, Faithfulness, Relevancy.
+
+Without the LLM judge, faithfulness and relevancy are lexical proxies based on token overlap. They do not
+understand meaning: "must not be reported" scores as faithful to "must be reported".
+"""
 
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
 from dataclasses import dataclass
@@ -11,6 +16,8 @@ from typing import Any
 import httpx
 
 from production_rag.config import Settings
+
+_LOG = logging.getLogger(__name__)
 
 _TOKEN_RE = re.compile(r"[\w]+(?:[.-][\w]+)*", re.UNICODE)
 _CITE_STRIP_RE = re.compile(r"\[[^\[\]\n]*#\d+\s*\]")
@@ -80,11 +87,11 @@ def evaluate_single_turn(
     ctx_toks = _content_tokens(" ".join(str(c.get("text") or "") for c in contexts))
     context_recall = (len(gt_toks & ctx_toks) / len(gt_toks)) if gt_toks else 0.0
 
-    # 3. Faithfulness (fraction of answer tokens supported by retrieved context)
+    # 3. Faithfulness, lexical proxy (fraction of answer tokens that appear in retrieved context)
     ans_toks = _content_tokens(answer)
     faithfulness = (len(ans_toks & ctx_toks) / len(ans_toks)) if ans_toks else 0.0
 
-    # 4. Answer Relevancy (alignment of answer with question + ground truth intent)
+    # 4. Answer Relevancy, lexical proxy (token overlap with question + ground truth)
     q_toks = _content_tokens(question)
     intent_toks = q_toks | gt_toks
     answer_relevancy = (len(ans_toks & intent_toks) / max(1, len(q_toks))) if ans_toks else 0.0
@@ -96,6 +103,8 @@ def evaluate_single_turn(
         if verdict is not None:
             faithfulness = verdict["faithfulness"]
             answer_relevancy = verdict["answer_relevancy"]
+        else:
+            _LOG.warning("LLM judge gave no usable verdict; using lexical scores for this answer.")
 
     return TurnEvalResult(
         context_precision=round(context_precision, 4),

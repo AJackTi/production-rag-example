@@ -24,6 +24,7 @@ from production_rag.rerank import (
     NoOpReranker,
     OllamaLLMReranker,
     Reranker,
+    query_coverage,
 )
 from production_rag.store import retrieve_hybrid
 from production_rag.tracing import SpanTracer
@@ -31,6 +32,11 @@ from production_rag.tracing import SpanTracer
 
 # The model replies with this token when the context has no answer; the pipeline turns it into a refusal
 NOT_FOUND_TOKEN = "NOT_FOUND"
+# Only the token standing alone (optionally followed by citations) is a refusal, not an error code in a sentence
+_NOT_FOUND_RE = re.compile(rf"(?:^|[.!?\n])[\s\"'`*]*{NOT_FOUND_TOKEN}[\"'`*]*\s*(?:[.!\n\[]|$)")
+# Offline mode has no LLM to say NOT_FOUND, so it refuses when no context covers enough of the question.
+# Tuned on both bundled corpora: supported questions reach 0.5 or more, unrelated ones stay at 0.4 or less.
+_MIN_OFFLINE_COVERAGE = 0.45
 # Letters specific to Vietnamese; small models often drift to English without an explicit hint
 _VIETNAMESE_RE = re.compile(r"[ăđơưạảấầẩẫậắằẳẵặẹẻẽếềểễệỉịọỏốồổỗộớờởỡợụủứừửữựỳỵỷỹ]", re.IGNORECASE)
 
@@ -54,7 +60,7 @@ def build_reranker(name: str, settings: Settings) -> Reranker:
     if name == "lexical":
         return LexicalInteractionReranker()
     if name == "ollama":
-        return OllamaLLMReranker(settings.ollama_base_url, settings.chat_model, settings.timeout_seconds)
+        return OllamaLLMReranker(settings.ollama_base_url, settings.rerank_model, settings.timeout_seconds)
     if name == "cross-encoder":
         return CrossEncoderReranker(settings.cross_encoder_model)
     raise ValueError(f"Unsupported reranker: {name!r}")
@@ -65,6 +71,8 @@ def _generate_answer(query: str, contexts: list[dict[str, Any]], settings: Setti
         return REFUSAL_MESSAGE
 
     if settings.provider == "fake":
+        if max(query_coverage(query, str(c["text"])) for c in contexts) < _MIN_OFFLINE_COVERAGE:
+            return NOT_FOUND_TOKEN
         top = contexts[0]
         cid = top["chunk_id"]
         body_lines = [
@@ -185,13 +193,14 @@ def run_production_rag(
             safe_candidates, stripped_injections = sanitize_context_chunks(candidates)
 
         reranker = build_reranker(reranker_name, settings)
-        with trace.span("rerank_stage2", reranker=reranker.name, top_k=settings.top_k_final):
+        with trace.span("rerank_stage2", reranker=reranker.name, top_k=settings.top_k_final) as span:
             safe_contexts = reranker.rerank(safe_query, safe_candidates, top_k=settings.top_k_final)
+            span["attributes"]["reranker"] = reranker.name  # The Ollama reranker reports a fallback here
 
         gen_model = "fake-extractive" if settings.provider == "fake" else settings.chat_model
         with trace.span("generate", provider=settings.provider, model=gen_model):
             raw_answer = _generate_answer(safe_query, safe_contexts, settings)
-            if NOT_FOUND_TOKEN in raw_answer:
+            if _NOT_FOUND_RE.search(raw_answer):
                 raw_answer = REFUSAL_MESSAGE  # Has no citation, so the output guardrail marks it refused
 
         valid_ids = {str(c["chunk_id"]) for c in safe_contexts}

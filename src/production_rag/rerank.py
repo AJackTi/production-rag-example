@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
 from typing import Any, Protocol
@@ -10,6 +11,8 @@ from typing import Any, Protocol
 import httpx
 
 from production_rag.config import DEFAULT_CROSS_ENCODER_MODEL, ProviderError
+
+_LOG = logging.getLogger(__name__)
 
 _TOKEN_RE = re.compile(r"[\w]+(?:[.-][\w]+)*", re.UNICODE)
 _STOPWORDS = frozenset(
@@ -33,6 +36,13 @@ def _tokens(text: str) -> list[str]:
         for t in _TOKEN_RE.findall(text)
         if len(t) >= 2 and t.lower() not in _STOPWORDS
     ]
+
+
+def query_coverage(query: str, text: str) -> float:
+    """Share of query tokens found in the text; codes and numbers count 2.5x."""
+    q_set = set(_tokens(query))
+    weights = {t: 2.5 if any(ch.isdigit() or ch == "-" for ch in t) else 1.0 for t in q_set}
+    return sum(weights[t] for t in q_set & set(_tokens(text))) / (sum(weights.values()) or 1.0)
 
 
 def _min_window_span(tokens: list[str], targets: set[str]) -> int:
@@ -122,9 +132,7 @@ class LexicalInteractionReranker:
             matched = q_set & d_set
 
             # 1. Weighted coverage (codes/numbers weighted 2.5x)
-            num_weight = sum(2.5 if any(ch.isdigit() or ch == "-" for ch in t) else 1.0 for t in matched)
-            den_weight = sum(2.5 if any(ch.isdigit() or ch == "-" for ch in t) else 1.0 for t in q_set) or 1.0
-            coverage = num_weight / den_weight
+            coverage = query_coverage(query, text)
 
             # 2. Bigram phrase match
             d_bigrams = set(zip(d_toks, d_toks[1:]))
@@ -150,7 +158,11 @@ class LexicalInteractionReranker:
 
 
 class OllamaLLMReranker:
-    """Pointwise LLM reranker using local Ollama (zero extra HuggingFace model downloads)."""
+    """Pointwise LLM reranker using local Ollama (zero extra HuggingFace model downloads).
+
+    LLM scores and stage-1 scores are on different scales, so they are never mixed: if one candidate
+    cannot be scored, all candidates keep their stage-1 order and `name` reports the fallback.
+    """
 
     name = "ollama"
 
@@ -168,6 +180,7 @@ class OllamaLLMReranker:
     ) -> list[dict[str, Any]]:
         if top_k <= 0 or not candidates:
             return []
+        self.name = "ollama"
         scored: list[dict[str, Any]] = []
         with httpx.Client(base_url=self.base_url, timeout=self.timeout) as client:
             for cand in candidates:
@@ -176,7 +189,6 @@ class OllamaLLMReranker:
                     'Respond ONLY with a JSON object having numeric key "score".\n\n'
                     f"Question: {query}\nPassage: {str(cand.get('text') or '')[:600]}"
                 )
-                fallback = float(cand.get("stage1_score") or 0.0)
                 try:
                     resp = client.post(
                         "/api/generate",
@@ -193,14 +205,21 @@ class OllamaLLMReranker:
                     raw = body.get("response", "{}") if isinstance(body, dict) else "{}"
                     parsed = json.loads(raw)
                     if not isinstance(parsed, dict) or "score" not in parsed or isinstance(parsed["score"], bool):
-                        val = fallback
-                    else:
-                        candidate_val = float(parsed["score"])
-                        val = max(0.0, min(1.0, candidate_val)) if math.isfinite(candidate_val) else fallback
-                except (httpx.HTTPError, ValueError, TypeError):
-                    val = fallback
+                        raise ValueError("reply has no numeric score")
+                    val = float(parsed["score"])
+                    if not math.isfinite(val):
+                        raise ValueError("score is not finite")
+                except (httpx.HTTPError, ValueError, TypeError) as exc:
+                    _LOG.warning(
+                        "Ollama reranker (model %s) failed on %s: %s. Using stage-1 order for all candidates.",
+                        self.model,
+                        cand.get("chunk_id"),
+                        exc,
+                    )
+                    self.name = "stage1 (ollama rerank failed)"
+                    return NoOpReranker().rerank(query, candidates, top_k=top_k)
                 item = dict(cand)
-                item["rerank_score"] = round(val, 5)
+                item["rerank_score"] = round(max(0.0, min(1.0, val)), 5)
                 scored.append(item)
         scored.sort(key=lambda c: c["rerank_score"], reverse=True)
         return scored[:top_k]

@@ -17,7 +17,7 @@ from typing import Any
 import httpx
 
 from production_rag.config import ProviderError, Settings
-from production_rag.guardrails import mask_sensitive_text
+from production_rag.guardrails import _fold, mask_sensitive_text
 
 _TOKEN_RE = re.compile(r"[\w]+(?:[.-][\w]+)*", re.UNICODE)
 _BM25_ANALYZER = "unigram+bigram-v1"
@@ -124,7 +124,26 @@ def _cosine(a: list[float], b: list[float]) -> float:
     return dot / (na * nb)
 
 
-def _split_markdown(path: Path) -> list[dict[str, Any]]:
+def _slug(source: str) -> str:
+    """Turn a relative path into an ID that can sit in [brackets] and that the PII masker leaves alone."""
+    slug = source
+    for _ in range(2):  # Second pass cleans up the [REDACTED_*] marker
+        folded, _origin = _fold(slug)
+        slug = mask_sensitive_text(re.sub(r"[^\w./-]+", "-", folded).strip("-"))[0]
+    return slug or "doc"
+
+
+def _document_ids(sources: list[str]) -> dict[str, str]:
+    """Map each relative path to a unique ID, e.g. "eu/Refund Policy.md" -> "eu/refund-policy"."""
+    slugs = {s: _slug(str(Path(s).with_suffix("").as_posix())) for s in sources}
+    counts = Counter(slugs.values())
+    return {
+        s: slug if counts[slug] == 1 else f"{slug}-{hashlib.blake2b(s.encode('utf-8'), digest_size=4).hexdigest()}"
+        for s, slug in slugs.items()
+    }
+
+
+def _split_markdown(path: Path, source: str, document_id: str) -> list[dict[str, Any]]:
     raw = path.read_text(encoding="utf-8").strip()
     paras = [p.strip() for p in re.split(r"\n\s*\n", raw) if p.strip()]
     chunks: list[dict[str, Any]] = []
@@ -134,8 +153,8 @@ def _split_markdown(path: Path) -> list[dict[str, Any]]:
             heading = para.splitlines()[0].lstrip("# ").strip()
         chunks.append(
             {
-                "chunk_id": f"{path.stem}#{idx}",
-                "source": path.name,
+                "chunk_id": f"{document_id}#{idx}",
+                "source": source,
                 "section": heading,
                 "text": para,
             }
@@ -182,8 +201,11 @@ def build_index(settings: Settings) -> dict[str, Any]:
     """Ingest docs into a zero-pickle UTF-8 JSON index (dense vectors + BM25 tokens)."""
     files = collect_docs(settings.docs_dir)
     chunks: list[dict[str, Any]] = []
-    for f in files:
-        chunks.extend(_split_markdown(f))
+    base = settings.docs_dir.resolve()
+    sources = [f.relative_to(base).as_posix() for f in files]
+    document_ids = _document_ids(sources)
+    for f, source in zip(files, sources):
+        chunks.extend(_split_markdown(f, source, document_ids[source]))
 
     vectors = embed_texts([c["text"] for c in chunks], settings) if chunks else []
     if len(vectors) != len(chunks):
@@ -199,6 +221,7 @@ def build_index(settings: Settings) -> dict[str, Any]:
     payload = {
         "provider": settings.provider,
         "embed_model": settings.embed_model if settings.provider != "fake" else "fake-hash-128",
+        "docs_dir": str(base),
         "bm25_analyzer": _BM25_ANALYZER,
         "chunks": chunks,
     }
@@ -231,6 +254,12 @@ def retrieve_hybrid(query: str, settings: Settings, *, top_k: int) -> list[dict[
 
     if data.get("bm25_analyzer") != _BM25_ANALYZER:
         raise ValueError("Index was built with an older BM25 tokenizer. Re-run `ingest`.")
+
+    if data.get("docs_dir") != str(settings.docs_dir.resolve()):
+        raise ValueError(
+            f"Index was built from {data.get('docs_dir')!r}, but RAG_DOCS_DIR is {str(settings.docs_dir)!r}. "
+            "Re-run `ingest`."
+        )
 
     chunks: list[dict[str, Any]] = data.get("chunks") or []
     if not chunks or top_k <= 0:
