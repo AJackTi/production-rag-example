@@ -113,3 +113,7 @@ make test
 ## 5. Series Navigation
 
 * **Full Master Roadmap & Comparison Hub:** [rag-mastery-roadmap](https://github.com/AJackTi/rag-mastery-roadmap)
+
+## License
+
+[MIT](LICENSE)
