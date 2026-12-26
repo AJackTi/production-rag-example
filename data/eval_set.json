@@ -1,0 +1,32 @@
+[
+  {
+    "id": "e1",
+    "question": "What is the TRIAL-HB-402 oral dosage and primary efficacy endpoint week?",
+    "expected_source": "trial_protocol.md",
+    "ground_truth": "TRIAL-HB-402 administers 25 mg BID oral capsules with the primary efficacy endpoint evaluated at Week 24."
+  },
+  {
+    "id": "e2",
+    "question": "Under SAE-REPORT-24H, how quickly must fatal adverse events be reported and to which board?",
+    "expected_source": "adverse_events.md",
+    "ground_truth": "Fatal or life-threatening SAEs under SAE-REPORT-24H must be reported within 24 hours to IRB-900."
+  },
+  {
+    "id": "e3",
+    "question": "What storage temperature and alarm threshold govern BIO-CRYO-80 freezers?",
+    "expected_source": "cold_chain_sop.md",
+    "ground_truth": "BIO-CRYO-80 requires -80C +/- 5C storage and EXCUR-15M triggers quarantine above -70C for more than 15 minutes."
+  },
+  {
+    "id": "e4",
+    "question": "What alpha, power, and target patient enrollment are defined in SAP-V3?",
+    "expected_source": "biostats_plan.md",
+    "ground_truth": "SAP-V3 defines two-sided alpha = 0.05, 90% statistical power, and target enrollment of 480 patients."
+  },
+  {
+    "id": "e5",
+    "question": "When does cold-chain courier route COURIER-MED-7 depart daily?",
+    "expected_source": "vendor_memo.md",
+    "ground_truth": "Route COURIER-MED-7 departs daily at 06:00 UTC using validated dry-ice shippers."
+  }
+]

@@ -1,0 +1,132 @@
+"""Configuration loading and validation for production-rag-example."""
+
+from __future__ import annotations
+
+import math
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from urllib.parse import urlparse
+
+from dotenv import dotenv_values
+
+_VALID_PROVIDERS = frozenset({"fake", "ollama", "openai"})
+_VALID_RERANKERS = frozenset({"none", "lexical", "ollama", "cross-encoder"})
+
+
+class ConfigError(ValueError):
+    """Raised when production RAG configuration is invalid."""
+
+
+def _validate_url(raw: str, env_name: str) -> str:
+    cleaned = raw.strip().rstrip("/")
+    parsed = urlparse(cleaned)
+    if (
+        parsed.scheme not in {"http", "https"}
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        raise ConfigError(
+            f"Invalid {env_name}={raw!r}. Must be an http:// or https:// URL with host and no embedded credentials."
+        )
+    return cleaned
+
+
+@dataclass(frozen=True)
+class Settings:
+    provider: str = "fake"
+    docs_dir: Path = Path("data/docs")
+    index_dir: Path = Path(".index")
+    traces_file: Path = Path("traces/rag_traces.jsonl")
+    reranker: str = "lexical"
+    top_k_retrieve: int = 8
+    top_k_final: int = 3
+    timeout_seconds: float = 60.0
+    ollama_base_url: str = "http://127.0.0.1:11434"
+    chat_model: str = "qwen2.5:3b"
+    embed_model: str = "nomic-embed-text"
+    openai_api_key: str | None = field(default=None, repr=False)
+    openai_base_url: str | None = None
+    langfuse_host: str | None = None
+    langfuse_public_key: str | None = field(default=None, repr=False)
+    langfuse_secret_key: str | None = field(default=None, repr=False)
+
+    def __post_init__(self) -> None:
+        if self.provider not in _VALID_PROVIDERS:
+            raise ConfigError(f"Invalid RAG_PROVIDER={self.provider!r}. Expected one of {sorted(_VALID_PROVIDERS)}.")
+        if self.reranker not in _VALID_RERANKERS:
+            raise ConfigError(f"Invalid RAG_RERANKER={self.reranker!r}. Expected one of {sorted(_VALID_RERANKERS)}.")
+        if self.top_k_retrieve <= 0:
+            raise ConfigError(f"Invalid RAG_TOP_K_RETRIEVE={self.top_k_retrieve}. Must be > 0.")
+        if self.top_k_final <= 0:
+            raise ConfigError(f"Invalid RAG_TOP_K_FINAL={self.top_k_final}. Must be > 0.")
+        if not math.isfinite(self.timeout_seconds) or self.timeout_seconds <= 0:
+            raise ConfigError(f"Invalid RAG_TIMEOUT_SECONDS={self.timeout_seconds!r}. Must be finite > 0.")
+        object.__setattr__(self, "ollama_base_url", _validate_url(self.ollama_base_url, "OLLAMA_BASE_URL"))
+        if self.openai_base_url:
+            object.__setattr__(self, "openai_base_url", _validate_url(self.openai_base_url, "OPENAI_BASE_URL"))
+        if self.langfuse_host:
+            object.__setattr__(self, "langfuse_host", _validate_url(self.langfuse_host, "LANGFUSE_HOST"))
+
+
+def _get(env: dict[str, str], name: str, default: str = "") -> str:
+    return env.get(name, default).strip()
+
+
+def _parse_int(env: dict[str, str], name: str, default: int) -> int:
+    raw = _get(env, name)
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise ConfigError(f"Invalid integer for {name}={raw!r}.") from exc
+
+
+def _parse_float(env: dict[str, str], name: str, default: float) -> float:
+    raw = _get(env, name)
+    if not raw:
+        return default
+    try:
+        val = float(raw)
+    except ValueError as exc:
+        raise ConfigError(f"Invalid float for {name}={raw!r}.") from exc
+    if not math.isfinite(val) or val <= 0:
+        raise ConfigError(f"Invalid {name}={raw!r}. Must be finite > 0.")
+    return val
+
+
+def load_settings(env_file: Path | None = None) -> Settings:
+    """Load settings from optional `.env` and process env without mutating `os.environ`."""
+    if env_file is not None:
+        target = env_file
+    else:
+        override = os.getenv("RAG_ENV_FILE", "").strip()
+        target = Path(override) if override else Path(".env")
+
+    merged: dict[str, str] = {}
+    if target.is_file():
+        for k, v in dotenv_values(target).items():
+            if v is not None:
+                merged[k] = v
+    merged.update(os.environ)
+
+    return Settings(
+        provider=(_get(merged, "RAG_PROVIDER", "fake") or "fake").lower(),
+        docs_dir=Path(_get(merged, "RAG_DOCS_DIR") or "data/docs"),
+        index_dir=Path(_get(merged, "RAG_INDEX_DIR") or ".index"),
+        traces_file=Path(_get(merged, "RAG_TRACES_FILE") or "traces/rag_traces.jsonl"),
+        reranker=(_get(merged, "RAG_RERANKER", "lexical") or "lexical").lower(),
+        top_k_retrieve=_parse_int(merged, "RAG_TOP_K_RETRIEVE", 8),
+        top_k_final=_parse_int(merged, "RAG_TOP_K_FINAL", 3),
+        timeout_seconds=_parse_float(merged, "RAG_TIMEOUT_SECONDS", 60.0),
+        ollama_base_url=_get(merged, "OLLAMA_BASE_URL", "http://127.0.0.1:11434") or "http://127.0.0.1:11434",
+        chat_model=_get(merged, "RAG_CHAT_MODEL", "qwen2.5:3b") or "qwen2.5:3b",
+        embed_model=_get(merged, "RAG_EMBED_MODEL", "nomic-embed-text") or "nomic-embed-text",
+        openai_api_key=_get(merged, "OPENAI_API_KEY") or None,
+        openai_base_url=_get(merged, "OPENAI_BASE_URL") or None,
+        langfuse_host=_get(merged, "LANGFUSE_HOST") or None,
+        langfuse_public_key=_get(merged, "LANGFUSE_PUBLIC_KEY") or None,
+        langfuse_secret_key=_get(merged, "LANGFUSE_SECRET_KEY") or None,
+    )

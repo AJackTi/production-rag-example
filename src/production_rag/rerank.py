@@ -1,0 +1,193 @@
+"""Second-stage rerankers: Lexical interaction, Ollama LLM pointwise, and Cross-Encoder."""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import Any, Protocol
+
+import httpx
+
+_TOKEN_RE = re.compile(r"[\w]+(?:[.-][\w]+)*", re.UNICODE)
+_STOPWORDS = frozenset(
+    {
+        "the", "and", "for", "with", "that", "this", "from", "are", "was", "were",
+        "what", "when", "where", "who", "how", "why", "can", "does", "did", "have",
+        "has", "had", "not", "but", "you", "your", "our", "all", "any", "into",
+        "is", "of", "in", "on", "to", "at", "by", "an", "be", "or", "it", "as",
+    }
+)
+
+
+def _tokens(text: str) -> list[str]:
+    return [
+        t.lower()
+        for t in _TOKEN_RE.findall(text)
+        if len(t) >= 2 and t.lower() not in _STOPWORDS
+    ]
+
+
+class Reranker(Protocol):
+    name: str
+
+    def rerank(
+        self,
+        query: str,
+        candidates: list[dict[str, Any]],
+        *,
+        top_k: int,
+    ) -> list[dict[str, Any]]: ...
+
+
+class NoOpReranker:
+    name = "none"
+
+    def rerank(
+        self,
+        query: str,
+        candidates: list[dict[str, Any]],
+        *,
+        top_k: int,
+    ) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for cand in candidates[:top_k]:
+            item = dict(cand)
+            item["rerank_score"] = float(cand.get("stage1_score") or 0.0)
+            out.append(item)
+        return out
+
+
+class LexicalInteractionReranker:
+    """Deterministic second-stage query-document interaction reranker (offline-friendly).
+
+    Models three cross-encoder signals cheaply:
+    1. Exact code / numeric token matches (e.g. TRIAL-HB-402, SAE-REPORT-24H, 25, 24).
+    2. Adjacent bigram phrase overlap between query and passage.
+    3. Minimum token span proximity (density of query terms occurring close together).
+    """
+
+    name = "lexical"
+
+    def rerank(
+        self,
+        query: str,
+        candidates: list[dict[str, Any]],
+        *,
+        top_k: int,
+    ) -> list[dict[str, Any]]:
+        q_toks = _tokens(query)
+        q_set = set(q_toks)
+        q_bigrams = set(zip(q_toks, q_toks[1:]))
+        scored: list[dict[str, Any]] = []
+
+        for cand in candidates:
+            text = str(cand.get("text") or "")
+            d_toks = _tokens(text)
+            d_set = set(d_toks)
+            matched = q_set & d_set
+
+            # 1. Weighted coverage (codes/numbers weighted 2.5x)
+            num_weight = sum(2.5 if any(ch.isdigit() or ch == "-" for ch in t) else 1.0 for t in matched)
+            den_weight = sum(2.5 if any(ch.isdigit() or ch == "-" for ch in t) else 1.0 for t in q_set) or 1.0
+            coverage = num_weight / den_weight
+
+            # 2. Bigram phrase match
+            d_bigrams = set(zip(d_toks, d_toks[1:]))
+            bigram_score = (len(q_bigrams & d_bigrams) / len(q_bigrams)) if q_bigrams else 0.0
+
+            # 3. Term proximity bonus (how tightly matched query tokens cluster in the passage)
+            positions = [idx for idx, tok in enumerate(d_toks) if tok in q_set]
+            if len(positions) >= 2:
+                span = max(1, positions[-1] - positions[0])
+                proximity = min(1.0, len(matched) / (span + 1.0))
+            elif len(positions) == 1:
+                proximity = 0.25
+            else:
+                proximity = 0.0
+
+            stage1 = float(cand.get("stage1_score") or 0.0)
+            score = round(0.60 * coverage + 0.20 * bigram_score + 0.15 * proximity + 0.05 * min(1.0, stage1), 5)
+            item = dict(cand)
+            item["rerank_score"] = score
+            scored.append(item)
+
+        scored.sort(key=lambda c: c["rerank_score"], reverse=True)
+        return scored[:top_k]
+
+
+class OllamaLLMReranker:
+    """Pointwise LLM reranker using local Ollama (zero extra HuggingFace model downloads)."""
+
+    name = "ollama"
+
+    def __init__(self, base_url: str, model: str, timeout: float = 60.0) -> None:
+        self.base_url = base_url.rstrip("/")
+        self.model = model
+        self.timeout = timeout
+
+    def rerank(
+        self,
+        query: str,
+        candidates: list[dict[str, Any]],
+        *,
+        top_k: int,
+    ) -> list[dict[str, Any]]:
+        scored: list[dict[str, Any]] = []
+        with httpx.Client(base_url=self.base_url, timeout=self.timeout) as client:
+            for cand in candidates:
+                prompt = (
+                    "Rate how directly the passage answers the question on a scale from 0.0 to 1.0.\n"
+                    'Respond with JSON ONLY: {"score": <float between 0.0 and 1.0>}\n\n'
+                    f"Question: {query}\nPassage: {cand.get('text', '')[:600]}"
+                )
+                try:
+                    resp = client.post(
+                        "/api/generate",
+                        json={"model": self.model, "prompt": prompt, "stream": False, "format": "json"},
+                    )
+                    resp.raise_for_status()
+                    raw = resp.json().get("response", "{}")
+                    parsed = json.loads(raw)
+                    val = float(parsed.get("score", 0.0))
+                    val = max(0.0, min(1.0, val))
+                except (httpx.HTTPError, ValueError, TypeError):
+                    val = float(cand.get("stage1_score") or 0.0)
+                item = dict(cand)
+                item["rerank_score"] = round(val, 5)
+                scored.append(item)
+        scored.sort(key=lambda c: c["rerank_score"], reverse=True)
+        return scored[:top_k]
+
+
+class CrossEncoderReranker:
+    """Real HuggingFace Cross-Encoder reranker (requires optional `.[rerank]` extra)."""
+
+    name = "cross-encoder"
+
+    def __init__(self, model_name: str = "cross-encoder/ms-marco-MiniLM-L-6-v2") -> None:
+        try:
+            from sentence_transformers import CrossEncoder
+        except ImportError as exc:
+            raise RuntimeError(
+                "CrossEncoderReranker requires `sentence-transformers`. Install via `pip install -e '.[rerank]'`."
+            ) from exc
+        self._model = CrossEncoder(model_name)
+
+    def rerank(
+        self,
+        query: str,
+        candidates: list[dict[str, Any]],
+        *,
+        top_k: int,
+    ) -> list[dict[str, Any]]:
+        if not candidates:
+            return []
+        pairs = [(query, str(c.get("text") or "")) for c in candidates]
+        scores = self._model.predict(pairs)
+        out: list[dict[str, Any]] = []
+        for cand, sc in zip(candidates, scores):
+            item = dict(cand)
+            item["rerank_score"] = round(float(sc), 5)
+            out.append(item)
+        out.sort(key=lambda c: c["rerank_score"], reverse=True)
+        return out[:top_k]

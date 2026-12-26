@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "production-rag-example"
+version = "0.1.0"
+description = "Production RAG Engineering Lab: Two-Stage Reranking, 4-Metric RAGAS Evaluation, JSONL/Langfuse Tracing & Prompt-Injection Guardrails"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "httpx>=0.28.0,<1.0.0",
+    "python-dotenv>=1.2.0,<2.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=9.0.0,<10.0.0",
+]
+rerank = [
+    "sentence-transformers>=3.0.0",
+]
+
+[project.scripts]
+production-rag = "production_rag.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
