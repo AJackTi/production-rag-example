@@ -13,7 +13,7 @@ import httpx
 from production_rag.config import Settings
 
 _TOKEN_RE = re.compile(r"[\w]+(?:[.-][\w]+)*", re.UNICODE)
-_CITE_STRIP_RE = re.compile(r"\[[a-zA-Z0-9_.-]+#\d+\]")
+_CITE_STRIP_RE = re.compile(r"\[[^\[\]\n]*#\d+\s*\]")
 _STOPWORDS = frozenset(
     {
         "the", "and", "for", "with", "that", "this", "from", "are", "was", "were",

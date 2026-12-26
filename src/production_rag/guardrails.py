@@ -74,7 +74,9 @@ _PII_AND_SECRET_PATTERNS: list[tuple[str, re.Pattern[str], str]] = [
     ("bearer", re.compile(r"\bBearer\s+[A-Za-z0-9._-]{8,}\b", re.IGNORECASE), "Bearer [REDACTED]"),
 ]
 
-_CITATION_RE = re.compile(r"\[([a-zA-Z0-9_.-]+#\d+)\]")
+# One bracket may hold several IDs, e.g. "[a#1, b#2]"
+_CITATION_RE = re.compile(r"\[([^\[\]\n]*#\d+)\s*\]")
+_CITATION_SEP_RE = re.compile(r"(?<=\d)(?:\s*[,;]\s*|\s+)#?")
 
 
 class GuardrailBlockedError(ValueError):
@@ -181,25 +183,51 @@ def sanitize_context_chunks(chunks: list[dict[str, Any]]) -> tuple[list[dict[str
     return sanitized, stripped_total
 
 
+def _citation_key(cid: str) -> str:
+    return unicodedata.normalize("NFC", cid).casefold()
+
+
 def check_output_guardrail(
     answer: str,
     *,
     valid_chunk_ids: set[str],
     require_citation: bool = True,
 ) -> GuardrailOutcome:
-    """Strip fabricated [chunk_id] citations, mask leaked secrets, and fail closed if ungrounded."""
+    """Strip fabricated [chunk_id] citations, mask leaked secrets, and fail closed if ungrounded.
+
+    Citations that differ from a valid ID only by letter case or Unicode form are normalized to it.
+    Anything else (wrong name or number) still counts as fabricated.
+    """
     masked, redactions = mask_sensitive_text(answer)
     stripped: list[str] = []
     citations_used: list[str] = []
 
-    def _filter_cite(match: re.Match[str]) -> str:
-        cid = match.group(1)
+    by_key: dict[str, set[str]] = {}
+    for valid_id in valid_chunk_ids:
+        by_key.setdefault(_citation_key(valid_id), set()).add(valid_id)
+
+    def _resolve(cid: str) -> str | None:
         if cid in valid_chunk_ids:
+            return cid
+        matches = by_key.get(_citation_key(cid), set())
+        return next(iter(matches)) if len(matches) == 1 else None
+
+    def _filter_cite(match: re.Match[str]) -> str:
+        content = match.group(1).strip()
+        # Try the whole bracket first: file names, and so chunk IDs, may contain spaces
+        parts = [content] if _resolve(content) else _CITATION_SEP_RE.split(content)
+        resolved = [_resolve(p) for p in parts]
+        if not any(resolved) and any(re.search(r"\s", p) for p in parts):
+            return match.group(0)  # Ordinary bracketed prose such as "[see item #3]"
+        kept: list[str] = []
+        for part, cid in zip(parts, resolved):
+            if cid is None:
+                stripped.append(part)
+                continue
+            kept.append(f"[{cid}]")
             if cid not in citations_used:
                 citations_used.append(cid)
-            return match.group(0)
-        stripped.append(cid)
-        return ""
+        return " ".join(kept)
 
     cleaned = _CITATION_RE.sub(_filter_cite, masked)
     cleaned = re.sub(r"[ \t]{2,}", " ", cleaned).strip()
@@ -213,7 +241,9 @@ def check_output_guardrail(
             refused=True,
         )
 
-    if require_citation and (not cleaned or not citations_used):
+    # Citations alone are not an answer
+    has_content = re.search(r"\w", _CITATION_RE.sub("", cleaned)) is not None
+    if require_citation and (not has_content or not citations_used):
         return GuardrailOutcome(
             sanitized_text=REFUSAL_MESSAGE,
             redactions=redactions,

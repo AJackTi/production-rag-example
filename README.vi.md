@@ -105,6 +105,7 @@ make test
 * Che PII/secret toàn câu hỏi *trước khi* cắt `query_preview` trong JSONL/Langfuse; mọi key để trống trong `.env.example`, ẩn khỏi `repr(Settings)` và che trong thông báo lỗi / đầu ra LLM.
 * BM25 index cả unigram **và** bigram, nên từ ghép như "bảo hiểm" được khớp nguyên cụm. **Index tạo trước thay đổi này phải chạy lại `ingest`.**
 * `RAG_TEMPERATURE` (mặc định `0.1`) áp dụng khi sinh câu trả lời; LLM judge và Ollama reranker luôn chạy ở `0`.
+* Prompt liệt kê các chunk ID được phép trích dẫn và yêu cầu model trả `NOT_FOUND` khi ngữ cảnh không có đáp án; câu trả lời đó, hoặc câu không có trích dẫn hợp lệ hay không có nội dung, sẽ thành từ chối. ID chỉ khác chữ hoa/thường vẫn được chấp nhận.
 * **Giới hạn của guardrail:** việc lọc injection và PII dựa trên regex. Bộ lọc bỏ qua khác biệt hoa/thường, dấu tiếng Việt và ký tự ẩn, nhưng cách diễn đạt khác, ngôn ngữ khác hoặc nội dung mã hóa vẫn có thể lọt; dòng tài liệu chỉ trích dẫn câu tấn công cũng bị bỏ. Số điện thoại và email không được che. Khi chạy thật cần thêm bộ phân loại injection và công cụ nhận diện PII chuyên dụng.
 
 ---

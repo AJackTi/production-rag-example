@@ -105,6 +105,7 @@ make test
 * Full-query PII/secret masking runs *before* slicing `query_preview` in JSONL traces and Langfuse payloads; secrets remain blank in `.env.example`, excluded from `repr(Settings)`, and masked in provider errors and outputs.
 * BM25 indexes unigrams **and** bigrams, so Vietnamese compounds such as "bảo hiểm" match as a unit. **Indexes built before this change must be rebuilt with `ingest`.**
 * `RAG_TEMPERATURE` (default `0.1`) controls answer generation; the LLM judge and Ollama reranker always run at `0`.
+* The prompt lists the chunk IDs the model may cite and asks for `NOT_FOUND` when the context has no answer; that reply, and any reply without a valid citation or without content, becomes a refusal. IDs that differ only in letter case are accepted.
 * **Guardrail limits:** injection and PII checks are regex-based. They ignore case, Vietnamese diacritics and zero-width characters, but paraphrases, other languages and encoded payloads can still get through, and a document line that merely quotes an attack phrase is dropped. Phone numbers and emails are not masked. Add a dedicated classifier and PII detector before real use.
 
 ---
