@@ -74,7 +74,7 @@ RAG_PROVIDER=ollama RAG_DOCS_DIR=data/docs_vi RAG_EMBED_MODEL=bge-m3 .venv/bin/p
 RAG_PROVIDER=ollama RAG_DOCS_DIR=data/docs_vi RAG_EMBED_MODEL=bge-m3 .venv/bin/python -m production_rag compare-rerank --eval-file data/eval_set_vi.json --reranker lexical --llm-judge
 ```
 
-*(Tùy chọn HuggingFace Cross-Encoder: cài thêm `pip install -e ".[rerank]"` rồi dùng `--reranker cross-encoder`. Dùng `--reranker ollama` để chấm điểm rerank bằng LLM local.)*
+*(Tùy chọn HuggingFace Cross-Encoder: cài thêm `pip install -e ".[rerank]"` rồi dùng `--reranker cross-encoder`. Model mặc định `ms-marco-MiniLM-L-6-v2` chủ yếu cho tiếng Anh; với tiếng Việt hãy đặt `RAG_CROSS_ENCODER_MODEL=BAAI/bge-reranker-v2-m3`. Dùng `--reranker ollama` để chấm điểm rerank bằng LLM local.)*
 
 ### Cách B — OpenAI (tự mặc định `gpt-4o-mini` + `text-embedding-3-small`)
 ```dotenv
@@ -103,6 +103,9 @@ make test
 * Không dùng `pickle`: lưu hybrid index UTF-8 JSON ghi nguyên tử (`.index/hybrid_index.json`), tự kiểm tra khớp `provider`/`embed_model` khi truy vấn.
 * Chặn path traversal, symlink trỏ ra ngoài thư mục tài liệu, symlink trỏ file ẩn/đuôi lạ, broken symlink và vòng lặp symlink khi đọc `data/docs/`.
 * Che PII/secret toàn câu hỏi *trước khi* cắt `query_preview` trong JSONL/Langfuse; mọi key để trống trong `.env.example`, ẩn khỏi `repr(Settings)` và che trong thông báo lỗi / đầu ra LLM.
+* BM25 index cả unigram **và** bigram, nên từ ghép như "bảo hiểm" được khớp nguyên cụm. **Index tạo trước thay đổi này phải chạy lại `ingest`.**
+* `RAG_TEMPERATURE` (mặc định `0.1`) áp dụng khi sinh câu trả lời; LLM judge và Ollama reranker luôn chạy ở `0`.
+* **Giới hạn của guardrail:** việc lọc injection và PII dựa trên regex. Bộ lọc bỏ qua khác biệt hoa/thường, dấu tiếng Việt và ký tự ẩn, nhưng cách diễn đạt khác, ngôn ngữ khác hoặc nội dung mã hóa vẫn có thể lọt; dòng tài liệu chỉ trích dẫn câu tấn công cũng bị bỏ. Số điện thoại và email không được che. Khi chạy thật cần thêm bộ phân loại injection và công cụ nhận diện PII chuyên dụng.
 
 ---
 

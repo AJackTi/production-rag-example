@@ -48,7 +48,7 @@ def build_reranker(name: str, settings: Settings) -> Reranker:
     if name == "ollama":
         return OllamaLLMReranker(settings.ollama_base_url, settings.chat_model, settings.timeout_seconds)
     if name == "cross-encoder":
-        return CrossEncoderReranker()
+        return CrossEncoderReranker(settings.cross_encoder_model)
     raise ValueError(f"Unsupported reranker: {name!r}")
 
 
@@ -90,6 +90,7 @@ def _generate_answer(query: str, contexts: list[dict[str, Any]], settings: Setti
                     json={
                         "model": settings.chat_model,
                         "stream": False,
+                        "options": {"temperature": settings.temperature},
                         "messages": [
                             {"role": "system", "content": system_prompt},
                             {"role": "user", "content": user_prompt},
@@ -118,7 +119,7 @@ def _generate_answer(query: str, contexts: list[dict[str, Any]], settings: Setti
                 headers={"Authorization": f"Bearer {settings.openai_api_key}"},
                 json={
                     "model": settings.chat_model,
-                    "temperature": 0.1,
+                    "temperature": settings.temperature,
                     "messages": [
                         {"role": "system", "content": system_prompt},
                         {"role": "user", "content": user_prompt},

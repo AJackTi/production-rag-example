@@ -127,7 +127,13 @@ def _ollama_judge(
         with httpx.Client(base_url=settings.ollama_base_url, timeout=settings.timeout_seconds) as client:
             resp = client.post(
                 "/api/generate",
-                json={"model": settings.chat_model, "prompt": prompt, "stream": False, "format": "json"},
+                json={
+                    "model": settings.chat_model,
+                    "prompt": prompt,
+                    "stream": False,
+                    "format": "json",
+                    "options": {"temperature": 0},
+                },
             )
             resp.raise_for_status()
             body = resp.json()

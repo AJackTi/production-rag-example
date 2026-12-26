@@ -9,7 +9,7 @@ from typing import Any, Protocol
 
 import httpx
 
-from production_rag.config import ProviderError
+from production_rag.config import DEFAULT_CROSS_ENCODER_MODEL, ProviderError
 
 _TOKEN_RE = re.compile(r"[\w]+(?:[.-][\w]+)*", re.UNICODE)
 _STOPWORDS = frozenset(
@@ -180,7 +180,13 @@ class OllamaLLMReranker:
                 try:
                     resp = client.post(
                         "/api/generate",
-                        json={"model": self.model, "prompt": prompt, "stream": False, "format": "json"},
+                        json={
+                            "model": self.model,
+                            "prompt": prompt,
+                            "stream": False,
+                            "format": "json",
+                            "options": {"temperature": 0},
+                        },
                     )
                     resp.raise_for_status()
                     body = resp.json()
@@ -205,7 +211,7 @@ class CrossEncoderReranker:
 
     name = "cross-encoder"
 
-    def __init__(self, model_name: str = "cross-encoder/ms-marco-MiniLM-L-6-v2") -> None:
+    def __init__(self, model_name: str = DEFAULT_CROSS_ENCODER_MODEL) -> None:
         try:
             from sentence_transformers import CrossEncoder
         except ImportError as exc:

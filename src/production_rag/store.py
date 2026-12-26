@@ -9,6 +9,7 @@ import math
 import os
 import re
 import tempfile
+import unicodedata
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,7 @@ from production_rag.config import ProviderError, Settings
 from production_rag.guardrails import mask_sensitive_text
 
 _TOKEN_RE = re.compile(r"[\w]+(?:[.-][\w]+)*", re.UNICODE)
+_BM25_ANALYZER = "unigram+bigram-v1"
 _ALLOWED_EXT = frozenset({".md", ".txt"})
 
 
@@ -39,6 +41,21 @@ def _safe_resolve(path: Path, *, strict: bool = True) -> Path:
 
 def tokenize(text: str) -> list[str]:
     return [t.lower() for t in _TOKEN_RE.findall(text) if len(t) >= 2]
+
+
+def bm25_terms(text: str) -> list[str]:
+    """Unigrams plus adjacent bigrams for BM25.
+
+    Vietnamese puts spaces between syllables, not words, so bigrams keep compounds such as
+    "bảo hiểm" distinct from their parts. Single digits are kept so "Điều 5" stays searchable.
+    """
+    normalized = unicodedata.normalize("NFC", text).lower()
+    terms: list[str] = []
+    for line in normalized.splitlines():
+        toks = [t for t in _TOKEN_RE.findall(line) if len(t) >= 2 or t.isdigit()]
+        terms.extend(toks)
+        terms.extend(f"{a} {b}" for a, b in zip(toks, toks[1:]))
+    return terms
 
 
 def _fake_embed(text: str, dims: int = 128) -> list[float]:
@@ -175,13 +192,14 @@ def build_index(settings: Settings) -> dict[str, Any]:
         )
     for chunk, vec in zip(chunks, vectors):
         chunk["embedding"] = vec
-        chunk["tokens"] = tokenize(chunk["text"] + " " + chunk["source"])
+        chunk["tokens"] = bm25_terms(chunk["text"] + "\n" + chunk["source"])
 
     settings.index_dir.mkdir(parents=True, exist_ok=True)
     index_path = settings.index_dir / "hybrid_index.json"
     payload = {
         "provider": settings.provider,
         "embed_model": settings.embed_model if settings.provider != "fake" else "fake-hash-128",
+        "bm25_analyzer": _BM25_ANALYZER,
         "chunks": chunks,
     }
     fd, tmp_name = tempfile.mkstemp(prefix=".index-", suffix=".json", dir=settings.index_dir)
@@ -211,12 +229,15 @@ def retrieve_hybrid(query: str, settings: Settings, *, top_k: int) -> list[dict[
             f"provider={settings.provider!r} embed_model={expected_model!r}. Re-run `ingest`."
         )
 
+    if data.get("bm25_analyzer") != _BM25_ANALYZER:
+        raise ValueError("Index was built with an older BM25 tokenizer. Re-run `ingest`.")
+
     chunks: list[dict[str, Any]] = data.get("chunks") or []
     if not chunks or top_k <= 0:
         return []
 
     q_vec = embed_texts([query], settings)[0]
-    q_toks = tokenize(query)
+    q_toks = bm25_terms(query)
 
     # Dense ranking
     dense_scores = [_cosine(q_vec, c["embedding"]) for c in chunks]

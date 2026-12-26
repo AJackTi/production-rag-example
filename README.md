@@ -74,7 +74,7 @@ RAG_PROVIDER=ollama RAG_DOCS_DIR=data/docs_vi RAG_EMBED_MODEL=bge-m3 .venv/bin/p
 RAG_PROVIDER=ollama RAG_DOCS_DIR=data/docs_vi RAG_EMBED_MODEL=bge-m3 .venv/bin/python -m production_rag compare-rerank --eval-file data/eval_set_vi.json --reranker lexical --llm-judge
 ```
 
-*(Optional HuggingFace Cross-Encoder: `pip install -e ".[rerank]"` then pass `--reranker cross-encoder`. For Ollama pointwise LLM reranking, pass `--reranker ollama`.)*
+*(Optional HuggingFace Cross-Encoder: `pip install -e ".[rerank]"` then pass `--reranker cross-encoder`. The default `ms-marco-MiniLM-L-6-v2` mainly targets English; for Vietnamese set `RAG_CROSS_ENCODER_MODEL=BAAI/bge-reranker-v2-m3`. For Ollama pointwise LLM reranking, pass `--reranker ollama`.)*
 
 ### Option B — OpenAI (auto-defaults to `gpt-4o-mini` + `text-embedding-3-small`)
 ```dotenv
@@ -103,6 +103,9 @@ make test
 * Zero `pickle`: hybrid dense + BM25 index is persisted as atomic UTF-8 JSON (`.index/hybrid_index.json`), validating provider/model compatibility on load.
 * Strict path-containment, hidden-target, disallowed-extension, broken-symlink, and circular-symlink guards when loading `data/docs/`.
 * Full-query PII/secret masking runs *before* slicing `query_preview` in JSONL traces and Langfuse payloads; secrets remain blank in `.env.example`, excluded from `repr(Settings)`, and masked in provider errors and outputs.
+* BM25 indexes unigrams **and** bigrams, so Vietnamese compounds such as "bảo hiểm" match as a unit. **Indexes built before this change must be rebuilt with `ingest`.**
+* `RAG_TEMPERATURE` (default `0.1`) controls answer generation; the LLM judge and Ollama reranker always run at `0`.
+* **Guardrail limits:** injection and PII checks are regex-based. They ignore case, Vietnamese diacritics and zero-width characters, but paraphrases, other languages and encoded payloads can still get through, and a document line that merely quotes an attack phrase is dropped. Phone numbers and emails are not masked. Add a dedicated classifier and PII detector before real use.
 
 ---
 
