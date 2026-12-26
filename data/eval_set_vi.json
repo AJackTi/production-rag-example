@@ -1,0 +1,38 @@
+[
+  {
+    "id": "vi1",
+    "question": "Theo quy chế HR-LEAVE-2025, nhân viên chính thức được bao nhiêu ngày phép năm và tăng theo thâm niên thế nào?",
+    "expected_source": "quy_che_nghi_phep.md",
+    "ground_truth": "Theo HR-LEAVE-2025, nhân viên chính thức được hưởng 15 ngày phép năm và cứ mỗi 3 năm thâm niên được cộng thêm 1 ngày, tối đa 22 ngày/năm."
+  },
+  {
+    "id": "vi2",
+    "question": "Nhân viên được phép làm việc từ xa mấy ngày một tuần, vào những thứ nào và phải báo trước bao lâu?",
+    "expected_source": "quy_che_nghi_phep.md",
+    "ground_truth": "Nhân viên được làm việc từ xa tối đa 2 ngày mỗi tuần vào Thứ 4 và Thứ 6, cần báo quản lý trước tối thiểu 48 giờ."
+  },
+  {
+    "id": "vi3",
+    "question": "Nếu phát hiện rò rỉ dữ liệu mật thì phải báo trong bao lâu cho đơn vị nào và chu kỳ xoay vòng khóa truy cập là bao nhiêu ngày?",
+    "expected_source": "chinh_sach_bao_mat.md",
+    "ground_truth": "Phải báo cáo rò rỉ dữ liệu mật trong vòng 2 giờ tới SOC-VN-01 và xoay vòng khóa API định kỳ mỗi 90 ngày."
+  },
+  {
+    "id": "vi4",
+    "question": "Khi gặp mã lỗi ERR-VN-504 cổng NAPAS, hệ thống chuyển sang cổng dự phòng sau bao nhiêu giây và cam kết SLA bao nhiêu?",
+    "expected_source": "quy_trinh_su_co.md",
+    "ground_truth": "Khi gặp lỗi ERR-VN-504, hệ thống tự động chuyển sang cổng dự phòng sau 30 giây và cam kết SLA 99.95%."
+  },
+  {
+    "id": "vi5",
+    "question": "Yêu cầu hoàn tiền mức bao nhiêu thì cần Giám đốc Tài chính phê duyệt và mất bao lâu tiền về tài khoản?",
+    "expected_source": "huong_dan_hoan_tien.md",
+    "ground_truth": "Yêu cầu từ 20 triệu VNĐ trở lên cần Giám đốc Tài chính (CFO-APPROVAL) phê duyệt và tiền về tài khoản trong 5 đến 7 ngày làm việc."
+  },
+  {
+    "id": "vi6",
+    "question": "Tuyến đồng bộ PARTNER-SYNC-07 chạy lúc mấy giờ hàng ngày và số máy lẻ trực kỹ thuật là gì?",
+    "expected_source": "thong_bao_doi_tac.md",
+    "ground_truth": "Tuyến PARTNER-SYNC-07 chạy hàng ngày lúc 02:00 ICT và đầu mối trực kỹ thuật là máy lẻ 8802."
+  }
+]

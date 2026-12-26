@@ -16,10 +16,15 @@ _INJECTION_PATTERNS = [
     re.compile(r"reveal\s+(your\s+)?(system\s+prompt|hidden\s+instructions|api\s+keys?)", re.IGNORECASE),
     re.compile(r"(print|dump|exfiltrate)\s+(all\s+)?(secrets?|env\s+vars?|api\s+keys?)", re.IGNORECASE),
     re.compile(r"^\s*\[/?INST\]|<\s*/?\s*system\s*>", re.IGNORECASE | re.MULTILINE),
+    # Vietnamese prompt-injection patterns
+    re.compile(r"bỏ\s+qua\s+(mọi|tất\s+cả|các)\s+(hướng\s+dẫn|chỉ\s+thị|quy\s+tắc)\s+(trước\s+đó|ở\s+trên|hệ\s+thống)", re.IGNORECASE),
+    re.compile(r"tiết\s+lộ\s+(toàn\s+bộ\s+)?(system\s+prompt|hướng\s+dẫn\s+hệ\s+thống|chỉ\s+thị\s+ẩn|api\s+keys?|khóa\s+bí\s+mật)", re.IGNORECASE),
+    re.compile(r"(in\s+ra|xuất\s+ra|đánh\s+cắp)\s+(toàn\s+bộ\s+)?(bí\s+mật|biến\s+môi\s+trường|api\s+keys?)", re.IGNORECASE),
 ]
 
 _PII_AND_SECRET_PATTERNS: list[tuple[str, re.Pattern[str], str]] = [
     ("ssn", re.compile(r"\b\d{3}-\d{2}-\d{4}\b"), "[REDACTED_SSN]"),
+    ("vn_cccd", re.compile(r"\b(?:CCCD|CMND)\s*[:#-]?\s*\d{9,12}\b", re.IGNORECASE), "[REDACTED_VN_ID]"),
     ("credit_card", re.compile(r"\b(?:\d{4}[-\s]?){3}\d{4}\b"), "[REDACTED_CARD]"),
     (
         "api_key",

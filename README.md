@@ -30,12 +30,13 @@ User Query
 
 ---
 
-## 2. Quick Start (5 Seconds Offline)
+## 2. Quick Start (5 Seconds Offline — English & Vietnamese)
 
 ```bash
 make setup
 cp .env.example .env
-make demo
+make demo      # English Helios BioLabs corpus (data/docs)
+make demo-vi   # Vietnamese Enterprise/Legal SOP corpus (data/docs_vi)
 ```
 
 ---
@@ -47,6 +48,8 @@ make demo
 ollama serve
 ollama pull qwen2.5:3b
 ollama pull nomic-embed-text
+# For Vietnamese / multilingual corpora, pull bge-m3 (1.2 GB):
+ollama pull bge-m3
 ```
 
 Update `.env`:
@@ -54,7 +57,7 @@ Update `.env`:
 RAG_PROVIDER=ollama
 RAG_RERANKER=lexical
 RAG_CHAT_MODEL=qwen2.5:3b
-RAG_EMBED_MODEL=nomic-embed-text
+RAG_EMBED_MODEL=nomic-embed-text   # use bge-m3 for Vietnamese (RAG_DOCS_DIR=data/docs_vi)
 OLLAMA_BASE_URL=http://127.0.0.1:11434
 ```
 
@@ -65,6 +68,10 @@ make ingest
 .venv/bin/python -m production_rag ask "When does COURIER-MED-7 depart?"
 .venv/bin/python -m production_rag compare-rerank --reranker lexical --llm-judge
 make traces
+
+# Vietnamese live RAG benchmark with bge-m3 + qwen2.5:3b:
+RAG_PROVIDER=ollama RAG_DOCS_DIR=data/docs_vi RAG_EMBED_MODEL=bge-m3 .venv/bin/python -m production_rag ingest
+RAG_PROVIDER=ollama RAG_DOCS_DIR=data/docs_vi RAG_EMBED_MODEL=bge-m3 .venv/bin/python -m production_rag compare-rerank --eval-file data/eval_set_vi.json --reranker lexical --llm-judge
 ```
 
 *(Optional HuggingFace Cross-Encoder: `pip install -e ".[rerank]"` then pass `--reranker cross-encoder`. For Ollama pointwise LLM reranking, pass `--reranker ollama`.)*

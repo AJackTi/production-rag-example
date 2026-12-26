@@ -1,7 +1,7 @@
 PYTHON ?= .venv/bin/python
 PYTEST ?= .venv/bin/pytest
 
-.PHONY: setup test demo ingest compare traces
+.PHONY: setup test demo demo-vi ingest compare traces
 
 setup:
 	python3 -m venv .venv
@@ -13,6 +13,9 @@ test:
 
 demo:
 	$(PYTHON) -m production_rag demo
+
+demo-vi:
+	$(PYTHON) -m production_rag demo --lang vi
 
 ingest:
 	$(PYTHON) -m production_rag ingest

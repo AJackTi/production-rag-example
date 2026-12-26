@@ -21,6 +21,11 @@ _STOPWORDS = frozenset(
         "has", "had", "not", "but", "you", "your", "our", "all", "any", "into",
         "is", "of", "in", "on", "to", "at", "by", "an", "be", "or", "it", "as",
         "must", "under", "which", "based", "provided", "context", "answer",
+        # Vietnamese function words
+        "là", "của", "và", "các", "cho", "khi", "nào", "trong", "được", "theo",
+        "với", "một", "những", "như", "thì", "từ", "tới", "về", "có", "không",
+        "nếu", "bao", "nhiêu", "lâu", "gì", "mấy", "để", "này", "đó", "phải",
+        "cần", "hay", "hoặc", "vào", "thế",
     }
 )
 
