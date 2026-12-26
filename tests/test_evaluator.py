@@ -1,5 +1,6 @@
 import httpx
 
+from production_rag.cli import main
 from production_rag.config import Settings
 from production_rag.evaluator import _ollama_judge, aggregate_results, evaluate_single_turn
 
@@ -118,3 +119,27 @@ def test_ollama_judge_validates_dict_nan_missing_keys_and_avoids_zero_anchoring(
     assert _ollama_judge("Q", "A", ctx, settings) is None
     # 5. HTTP error returns None cleanly
     assert _ollama_judge("Q", "A", ctx, settings) is None
+
+
+def test_compare_reports_how_faithfulness_was_scored_and_warns_when_the_judge_is_unavailable(
+    monkeypatch, tmp_path, capsys
+):
+    for key in ["RAG_PROVIDER", "RAG_DOCS_DIR", "RAG_RERANKER"]:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("RAG_ENV_FILE", str(tmp_path / "missing"))
+    monkeypatch.setenv("RAG_INDEX_DIR", str(tmp_path / "idx"))
+    monkeypatch.setenv("RAG_TRACES_FILE", str(tmp_path / "t.jsonl"))
+    assert main(["ingest"]) == 0
+    assert main(["compare-rerank", "--llm-judge"]) == 0
+    captured = capsys.readouterr()
+    assert "--llm-judge needs RAG_PROVIDER=ollama" in captured.err
+    assert "Faithfulness/Relevancy=lexical overlap" in captured.out
+
+
+def test_failed_judge_call_is_logged(monkeypatch, caplog):
+    monkeypatch.setattr("production_rag.evaluator._ollama_judge", lambda *a: None)
+    evaluate_single_turn(
+        question="q", answer="a", contexts=[], ground_truth="g", expected_source="s",
+        settings=Settings(provider="ollama"), use_llm_judge=True,
+    )
+    assert "lexical scores" in caplog.text

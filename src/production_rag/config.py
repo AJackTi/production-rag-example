@@ -30,6 +30,10 @@ def _validate_url(raw: str, env_name: str) -> str:
         raise ConfigError(
             f"Invalid {env_name}: embedded URL credentials are not allowed (credentials redacted)."
         )
+    try:
+        parsed.port
+    except ValueError:
+        raise ConfigError(f"Invalid {env_name}: the port must be a number from 0 to 65535.") from None
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         raise ConfigError(
             f"Invalid {env_name}: must be an http:// or https:// URL with a valid host."
@@ -52,6 +56,7 @@ class Settings:
     ollama_base_url: str = "http://127.0.0.1:11434"
     chat_model: str = "qwen2.5:3b"
     embed_model: str = "nomic-embed-text"
+    rerank_model: str = "qwen2.5:3b"
     openai_api_key: str | None = field(default=None, repr=False)
     openai_base_url: str | None = None
     langfuse_host: str | None = None
@@ -124,6 +129,10 @@ def load_settings(env_file: Path | None = None) -> Settings:
     default_chat = "gpt-4o-mini" if provider == "openai" else "qwen2.5:3b"
     default_embed = "text-embedding-3-small" if provider == "openai" else "nomic-embed-text"
 
+    chat_model = _get(merged, "RAG_CHAT_MODEL") or default_chat
+    # The Ollama reranker always calls Ollama, so an OpenAI chat model name must not reach it
+    default_rerank = "qwen2.5:3b" if provider == "openai" else chat_model
+
     return Settings(
         provider=provider,
         docs_dir=Path(_get(merged, "RAG_DOCS_DIR") or "data/docs"),
@@ -136,8 +145,9 @@ def load_settings(env_file: Path | None = None) -> Settings:
         top_k_final=_parse_int(merged, "RAG_TOP_K_FINAL", 3),
         timeout_seconds=_parse_float(merged, "RAG_TIMEOUT_SECONDS", 60.0),
         ollama_base_url=_get(merged, "OLLAMA_BASE_URL", "http://127.0.0.1:11434") or "http://127.0.0.1:11434",
-        chat_model=_get(merged, "RAG_CHAT_MODEL", default_chat) or default_chat,
+        chat_model=chat_model,
         embed_model=_get(merged, "RAG_EMBED_MODEL", default_embed) or default_embed,
+        rerank_model=_get(merged, "RAG_RERANK_MODEL") or default_rerank,
         openai_api_key=_get(merged, "OPENAI_API_KEY") or None,
         openai_base_url=_get(merged, "OPENAI_BASE_URL") or None,
         langfuse_host=_get(merged, "LANGFUSE_HOST") or None,

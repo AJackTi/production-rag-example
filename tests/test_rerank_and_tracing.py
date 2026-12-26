@@ -2,7 +2,8 @@ import json
 import httpx
 import pytest
 
-from production_rag.config import ProviderError
+from production_rag.config import ProviderError, Settings, load_settings
+from production_rag.pipeline import build_reranker, run_production_rag
 from production_rag.rerank import (
     CrossEncoderReranker,
     LexicalInteractionReranker,
@@ -51,16 +52,15 @@ def test_lexical_reranker_uses_minimum_window_span_not_max_span():
     assert NoOpReranker().rerank("q", [tight_with_repeat], top_k=0) == []
 
 
-def test_ollama_llm_reranker_handles_valid_nondict_nan_and_http_error(monkeypatch):
-    req = httpx.Request("POST", "http://127.0.0.1:11434/api/generate")
-    responses = iter(
-        [
-            httpx.Response(200, json={"response": '{"score": 0.92}'}, request=req),
-            httpx.Response(200, json={"response": "null"}, request=req),
-            httpx.Response(200, json={"response": '{"score": "NaN"}'}, request=req),
-            httpx.Response(500, text="internal error", request=req),
-        ]
-    )
+_CANDIDATES = [
+    {"chunk_id": "first#1", "text": "first", "stage1_score": 0.98},
+    {"chunk_id": "second#2", "text": "second", "stage1_score": 0.95},
+    {"chunk_id": "third#3", "text": "third", "stage1_score": 0.88},
+]
+
+
+def _patch_ollama_scores(monkeypatch, replies: dict[str, httpx.Response]) -> list[str]:
+    models: list[str] = []
 
     class _FakeClient:
         def __init__(self, *args, **kwargs):
@@ -72,25 +72,71 @@ def test_ollama_llm_reranker_handles_valid_nondict_nan_and_http_error(monkeypatc
         def __exit__(self, *args):
             return False
 
-        def post(self, url, **kwargs):
-            return next(responses)
+        def post(self, url, *, json):
+            models.append(json["model"])
+            reply = replies[json["prompt"].rsplit("Passage: ", 1)[1]]
+            reply.request = httpx.Request("POST", f"http://127.0.0.1:11434{url}")
+            return reply
 
     monkeypatch.setattr(httpx, "Client", _FakeClient)
+    return models
+
+
+def _score(value: str) -> httpx.Response:
+    return httpx.Response(200, json={"response": value})
+
+
+def test_ollama_llm_reranker_orders_by_llm_score(monkeypatch):
+    replies = {"first": _score('{"score": 0.1}'), "second": _score('{"score": 7}'), "third": _score('{"score": 0.5}')}
+    _patch_ollama_scores(monkeypatch, replies)
     reranker = OllamaLLMReranker("http://127.0.0.1:11434", "qwen2.5:3b")
-    cands = [
-        {"chunk_id": "good#1", "text": "good", "stage1_score": 0.1},
-        {"chunk_id": "nondict#2", "text": "nondict", "stage1_score": 0.3},
-        {"chunk_id": "nan#3", "text": "nan", "stage1_score": 0.2},
-        {"chunk_id": "err#4", "text": "err", "stage1_score": 0.4},
-    ]
-    ranked = reranker.rerank("query", cands, top_k=4)
-    by_id = {c["chunk_id"]: c["rerank_score"] for c in ranked}
-    assert by_id["good#1"] == 0.92
-    assert by_id["nondict#2"] == 0.3
-    # NaN MUST fall back to stage1_score (0.2), NOT silently become 1.0!
-    assert by_id["nan#3"] == 0.2
-    assert by_id["err#4"] == 0.4
-    assert ranked[0]["chunk_id"] == "good#1"
+    ranked = reranker.rerank("query", _CANDIDATES, top_k=3)
+    assert [(c["chunk_id"], c["rerank_score"]) for c in ranked] == [("second#2", 1.0), ("third#3", 0.5), ("first#1", 0.1)]
+    assert reranker.name == "ollama"
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [_score("null"), _score("oops"), _score('{"score": "NaN"}'), _score('{"score": true}'), httpx.Response(500)],
+    ids=["non-dict", "not-json", "nan", "bool", "http-500"],
+)
+def test_one_failed_ollama_score_keeps_stage1_order_for_all_candidates(monkeypatch, caplog, bad):
+    # Mixing scales would let the unscored rank-3 chunk (stage-1 0.88) beat chunks the LLM scored lower
+    replies = {"first": _score('{"score": 0.2}'), "second": _score('{"score": 0.8}'), "third": bad}
+    _patch_ollama_scores(monkeypatch, replies)
+    reranker = OllamaLLMReranker("http://127.0.0.1:11434", "qwen2.5:3b")
+    ranked = reranker.rerank("query", _CANDIDATES, top_k=2)
+    assert [c["chunk_id"] for c in ranked] == ["first#1", "second#2"]
+    assert reranker.name == "stage1 (ollama rerank failed)"
+    assert "stage-1 order" in caplog.text
+
+
+def test_failed_rerank_is_labelled_in_result_and_trace(monkeypatch, tmp_path):
+    _patch_ollama_scores(monkeypatch, {"Dose is 25 mg.": httpx.Response(404)})
+    chunk = {"chunk_id": "a#1", "source": "a.md", "text": "Dose is 25 mg.", "stage1_score": 1.0}
+    monkeypatch.setattr("production_rag.pipeline.retrieve_hybrid", lambda *a, **k: [chunk])
+    settings = Settings(traces_file=tmp_path / "t.jsonl")
+    result = run_production_rag("What is the dose?", settings, reranker_override="ollama")
+    assert result.reranker_used == "stage1 (ollama rerank failed)"
+    record = json.loads(settings.traces_file.read_text(encoding="utf-8"))
+    span = next(s for s in record["spans"] if s["name"] == "rerank_stage2")
+    assert span["attributes"]["reranker"] == record["metadata"]["reranker"] == result.reranker_used
+
+
+@pytest.mark.parametrize(
+    "env, expected",
+    [
+        ({"RAG_PROVIDER": "openai"}, "qwen2.5:3b"),
+        ({"RAG_PROVIDER": "ollama", "RAG_CHAT_MODEL": "llama3.2"}, "llama3.2"),
+        ({"RAG_PROVIDER": "openai", "RAG_RERANK_MODEL": "llama3.2"}, "llama3.2"),
+    ],
+)
+def test_ollama_reranker_never_gets_the_openai_chat_model(monkeypatch, tmp_path, env, expected):
+    for key in ["RAG_CHAT_MODEL", "RAG_RERANK_MODEL"]:
+        monkeypatch.delenv(key, raising=False)
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    assert build_reranker("ollama", load_settings(env_file=tmp_path / "missing")).model == expected
 
 
 def test_cross_encoder_missing_dependency_raises_provider_error(monkeypatch):
@@ -157,3 +203,12 @@ def test_summarize_traces_uses_nearest_rank_p95_and_tolerates_corrupt_durations(
     assert summary["total_traces"] == 21
     # Nearest-rank p95 on 20 valid + 1 zeroed (0..20): ceil(0.95*21)-1 = 19 -> 19.0
     assert summary["p95_total_ms"] == 19.0
+
+
+def test_invalid_langfuse_url_never_breaks_the_answer(tmp_path):
+    tracer = SpanTracer(
+        tmp_path / "t.jsonl", langfuse_host="http://host:abc", langfuse_public_key="a", langfuse_secret_key="b"
+    )
+    with tracer.start_trace("ask", query="q"):
+        pass
+    assert (tmp_path / "t.jsonl").is_file()
