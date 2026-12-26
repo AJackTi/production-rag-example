@@ -10,11 +10,11 @@ User Query
    │
    ▼  [1. Input Guardrail]     Block direct prompt injection; mask SSN/Cards/API keys
    ▼  [2. Stage-1 Retrieval]   Hybrid Dense + BM25 + RRF (top_k=8 high recall)
-   ▼  [3. Stage-2 Reranker]    Lexical interaction | Ollama LLM | Cross-Encoder (top_k=3 precision)
-   ▼  [4. Context Guardrail]   Strip indirect prompt-injection lines hidden inside docs
+   ▼  [3. Context Guardrail]   Strip single- & cross-line indirect prompt-injection from candidates
+   ▼  [4. Stage-2 Reranker]    Lexical interaction | Ollama LLM | Cross-Encoder (top_k=3 precision)
    ▼  [5. Grounded Generate]   Cite [chunk_id] strictly from sanitized context
-   ▼  [6. Output Guardrail]    Remove fabricated citations & redact leaked secrets
-   ▼  [7. Span Tracer]         Persist per-stage ms to traces/rag_traces.jsonl (+ optional Langfuse)
+   ▼  [6. Output Guardrail]    Remove fabricated citations, mask leaked secrets & fail-closed if ungrounded
+   ▼  [7. Span Tracer]         Persist redacted per-stage ms to traces/rag_traces.jsonl (+ optional Langfuse)
 ```
 
 ---
@@ -23,10 +23,10 @@ User Query
 
 | Pillar | What You Practice | Where in Code |
 |---|---|---|
-| **1. Two-Stage Reranking** | Retrieve wide (`top_k=8` Hybrid RRF), then precision-rerank to `top_k=3` using `lexical`, `ollama` pointwise LLM scoring, or HuggingFace `cross-encoder`. | `src/production_rag/rerank.py` |
+| **1. Two-Stage Reranking** | Retrieve wide (`top_k=8` Hybrid RRF), sanitize candidates, then precision-rerank to `top_k=3` using `lexical` (minimum sliding-window proximity), `ollama` pointwise LLM scoring, or HuggingFace `cross-encoder`. | `src/production_rag/rerank.py` |
 | **2. 4-Metric RAGAS Evaluation** | Benchmark **Context Precision**, **Context Recall**, **Faithfulness**, **Answer Relevancy**, **Hit@1**, and **MRR** comparing Stage-1 Baseline vs Stage-2 Reranked (with optional `--llm-judge`). | `src/production_rag/evaluator.py` |
-| **3. Observability & Span Tracing** | Measure exact per-stage latency (`guardrail_input`, `retrieve_stage1`, `rerank_stage2`, `guardrail_context`, `generate`, `guardrail_output`) with `p50/p95` summaries and optional Langfuse ingestion. | `src/production_rag/tracing.py` |
-| **4. Defense-in-Depth Guardrails** | Fail-closed direct prompt-injection block, PII/secret redaction, **indirect prompt-injection stripping** tested against an adversarial line in `data/docs/vendor_memo.md`, and citation validation. | `src/production_rag/guardrails.py` |
+| **3. Observability & Span Tracing** | Measure exact per-stage latency (`guardrail_input`, `retrieve_stage1`, `guardrail_context`, `rerank_stage2`, `generate`, `guardrail_output`) with nearest-rank `p50/p95` summaries and optional Langfuse ingestion. | `src/production_rag/tracing.py` |
+| **4. Defense-in-Depth Guardrails** | Fail-closed direct prompt-injection block, PII/secret redaction (`sk-proj-*`, `pk-lf-*`, `sk-lf-*`, SSN, cards) before tracing, **indirect prompt-injection stripping** tested against `data/docs/vendor_memo.md`, and fail-closed grounded citations. | `src/production_rag/guardrails.py` |
 
 ---
 
@@ -40,8 +40,9 @@ make demo
 
 ---
 
-## 3. Running Live with Ollama on 16 GB Apple Silicon
+## 3. Running Live with Ollama, OpenAI, or Langfuse
 
+### Option A — Local Ollama (16 GB Apple Silicon)
 ```bash
 ollama serve
 ollama pull qwen2.5:3b
@@ -51,7 +52,7 @@ ollama pull nomic-embed-text
 Update `.env`:
 ```dotenv
 RAG_PROVIDER=ollama
-RAG_RERANKER=ollama
+RAG_RERANKER=lexical
 RAG_CHAT_MODEL=qwen2.5:3b
 RAG_EMBED_MODEL=nomic-embed-text
 OLLAMA_BASE_URL=http://127.0.0.1:11434
@@ -62,11 +63,27 @@ Then run live labs:
 make ingest
 .venv/bin/python -m production_rag ask "What is the TRIAL-HB-402 oral dosage and Week 24 endpoint?"
 .venv/bin/python -m production_rag ask "When does COURIER-MED-7 depart?"
-.venv/bin/python -m production_rag compare-rerank --reranker ollama --llm-judge
+.venv/bin/python -m production_rag compare-rerank --reranker lexical --llm-judge
 make traces
 ```
 
-*(Optional HuggingFace Cross-Encoder: `pip install -e ".[rerank]"` then pass `--reranker cross-encoder`.)*
+*(Optional HuggingFace Cross-Encoder: `pip install -e ".[rerank]"` then pass `--reranker cross-encoder`. For Ollama pointwise LLM reranking, pass `--reranker ollama`.)*
+
+### Option B — OpenAI (auto-defaults to `gpt-4o-mini` + `text-embedding-3-small`)
+```dotenv
+RAG_PROVIDER=openai
+OPENAI_API_KEY=sk-proj-...
+# Optional overrides:
+# RAG_CHAT_MODEL=gpt-4o-mini
+# RAG_EMBED_MODEL=text-embedding-3-small
+```
+
+### Option C — Optional Langfuse Export
+```dotenv
+LANGFUSE_HOST=http://127.0.0.1:3000
+LANGFUSE_PUBLIC_KEY=pk-lf-...
+LANGFUSE_SECRET_KEY=sk-lf-...
+```
 
 ---
 
@@ -76,9 +93,9 @@ make traces
 make test
 ```
 
-* Zero `pickle`: hybrid dense + BM25 index is persisted as atomic UTF-8 JSON (`.index/hybrid_index.json`).
-* Strict path-containment and circular-symlink guards when loading `data/docs/`.
-* All secrets (`OPENAI_API_KEY`, `LANGFUSE_SECRET_KEY`) remain blank in `.env.example`, excluded from `repr(Settings)`, and masked by output guardrails.
+* Zero `pickle`: hybrid dense + BM25 index is persisted as atomic UTF-8 JSON (`.index/hybrid_index.json`), validating provider/model compatibility on load.
+* Strict path-containment, hidden-target, disallowed-extension, broken-symlink, and circular-symlink guards when loading `data/docs/`.
+* Full-query PII/secret masking runs *before* slicing `query_preview` in JSONL traces and Langfuse payloads; secrets remain blank in `.env.example`, excluded from `repr(Settings)`, and masked in provider errors and outputs.
 
 ---
 

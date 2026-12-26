@@ -1,4 +1,7 @@
-from production_rag.evaluator import evaluate_single_turn
+import httpx
+
+from production_rag.config import Settings
+from production_rag.evaluator import _ollama_judge, aggregate_results, evaluate_single_turn
 
 
 def test_four_metric_ragas_evaluator_scores_grounded_vs_hallucinated_answers():
@@ -37,6 +40,81 @@ def test_four_metric_ragas_evaluator_scores_grounded_vs_hallucinated_answers():
     assert good.context_recall >= 0.7
     assert good.faithfulness >= 0.7
     assert good.answer_relevancy >= 0.5
+    assert good.hit_at_1 == 1.0
+    assert good.mrr == 1.0
 
     assert bad.faithfulness < 0.2
     assert bad.answer_relevancy < 0.2
+
+    # Rank-2 hit & miss cases + aggregate_results
+    rank2 = evaluate_single_turn(
+        question=question,
+        answer="BIO-CRYO-80",
+        contexts=contexts,
+        ground_truth="BIO-CRYO-80",
+        expected_source="cold_chain_sop.md",
+    )
+    assert rank2.hit_at_1 == 0.0
+    assert rank2.mrr == 0.5
+    assert rank2.context_precision == 0.5
+
+    miss = evaluate_single_turn(
+        question=question,
+        answer="none",
+        contexts=contexts,
+        ground_truth="none",
+        expected_source="nonexistent.md",
+    )
+    assert miss.hit_at_1 == 0.0
+    assert miss.mrr == 0.0
+
+    agg = aggregate_results([good, rank2])
+    assert agg["hit_at_1"] == 0.5
+    assert agg["mrr"] == 0.75
+
+
+def test_ollama_judge_validates_dict_nan_missing_keys_and_avoids_zero_anchoring(monkeypatch):
+    req = httpx.Request("POST", "http://127.0.0.1:11434/api/generate")
+    seen_prompts: list[str] = []
+    responses = iter(
+        [
+            httpx.Response(200, json={"response": '{"faithfulness": 0.95, "answer_relevancy": 0.88}'}, request=req),
+            httpx.Response(200, json={"response": "[0.9, 0.8]"}, request=req),
+            httpx.Response(200, json={"response": '{"faithfulness": "NaN", "answer_relevancy": 0.8}'}, request=req),
+            httpx.Response(200, json={"response": '{"faithfulness": 0.9}'}, request=req),
+            httpx.Response(503, text="unavailable", request=req),
+        ]
+    )
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def post(self, url, *, json):
+            seen_prompts.append(json["prompt"])
+            return next(responses)
+
+    monkeypatch.setattr(httpx, "Client", _FakeClient)
+    settings = Settings(provider="ollama")
+    ctx = [{"chunk_id": "a#1", "text": "Dosage is 25 mg BID."}]
+
+    # 1. Valid verdict
+    ok = _ollama_judge("What is dosage?", "25 mg BID [a#1]", ctx, settings)
+    assert ok == {"faithfulness": 0.95, "answer_relevancy": 0.88}
+    # Prompt must NOT include anchoring literal template `{"faithfulness": 0.0`
+    assert '{"faithfulness": 0.0' not in seen_prompts[0]
+
+    # 2. Non-dict JSON returns None (no AttributeError)
+    assert _ollama_judge("Q", "A", ctx, settings) is None
+    # 3. NaN returns None (must NOT become 1.0!)
+    assert _ollama_judge("Q", "A", ctx, settings) is None
+    # 4. Missing required key returns None
+    assert _ollama_judge("Q", "A", ctx, settings) is None
+    # 5. HTTP error returns None cleanly
+    assert _ollama_judge("Q", "A", ctx, settings) is None

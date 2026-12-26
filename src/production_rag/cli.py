@@ -7,7 +7,7 @@ import json
 import sys
 from pathlib import Path
 
-from production_rag.config import ConfigError, Settings, load_settings
+from production_rag.config import ConfigError, ProviderError, Settings, load_settings
 from production_rag.evaluator import aggregate_results, evaluate_single_turn
 from production_rag.guardrails import GuardrailBlockedError
 from production_rag.pipeline import run_production_rag
@@ -115,8 +115,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"Answer ({res.reranker_used} reranker): {res.answer}")
             if res.input_redactions:
                 print(f"[Guardrail] Masked input PII/secrets: {res.input_redactions}")
+            if res.output_redactions:
+                print(f"[Guardrail] Masked output PII/secrets: {res.output_redactions}")
             if res.indirect_injections_stripped:
-                print(f"[Guardrail] Stripped {res.indirect_injections_stripped} indirect prompt-injection line(s) from retrieved context.")
+                print(
+                    f"[Guardrail] Stripped {res.indirect_injections_stripped} indirect prompt-injection line(s) from retrieved context."
+                )
             if res.stripped_citations:
                 print(f"[Guardrail] Removed ungrounded citations: {res.stripped_citations}")
             return 0
@@ -156,7 +160,7 @@ def main(argv: list[str] | None = None) -> int:
     except GuardrailBlockedError as exc:
         print(f"Blocked: {exc}", file=sys.stderr)
         return 2
-    except (ConfigError, UnsafePathError, FileNotFoundError, ValueError) as exc:
+    except (ConfigError, ProviderError, UnsafePathError, FileNotFoundError, ValueError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
     return 0

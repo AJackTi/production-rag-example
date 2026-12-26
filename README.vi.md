@@ -10,21 +10,23 @@ Câu hỏi người dùng
    │
    ▼  [1. Input Guardrail]     Chặn direct prompt injection; che SSN/Thẻ/API key
    ▼  [2. Stage-1 Retrieval]   Hybrid Dense + BM25 + RRF (top_k=8 recall rộng)
-   ▼  [3. Stage-2 Reranker]    Lexical interaction | Ollama LLM | Cross-Encoder (top_k=3 chính xác cao)
-   ▼  [4. Context Guardrail]   Lọc bỏ lệnh indirect prompt-injection ẩn trong tài liệu
+   ▼  [3. Context Guardrail]   Lọc bỏ indirect prompt-injection (1 dòng & nhiều dòng) trước khi rerank
+   ▼  [4. Stage-2 Reranker]    Lexical interaction | Ollama LLM | Cross-Encoder (top_k=3 chính xác cao)
    ▼  [5. Grounded Generate]   Trả lời bám ngữ cảnh kèm trích dẫn [chunk_id]
-   ▼  [6. Output Guardrail]    Gỡ bỏ citation bịa đặt & che secret bị rò rỉ
-   ▼  [7. Span Tracer]         Ghi độ trễ từng bước vào traces/rag_traces.jsonl (+ tùy chọn Langfuse)
+   ▼  [6. Output Guardrail]    Gỡ bỏ citation giả, che secret rò rỉ & fail-closed nếu thiếu bằng chứng
+   ▼  [7. Span Tracer]         Ghi độ trễ từng bước (đã che PII) vào traces/rag_traces.jsonl (+ Langfuse)
 ```
 
 ---
 
 ## 1. Bốn trụ cột Production RAG bạn sẽ nắm vững
 
-1. **Reranking 2 tầng (`src/production_rag/rerank.py`):** Tầng 1 lấy rộng (`top_k=8` Hybrid RRF), tầng 2 chấm điểm tương tác truy vấn–đoạn văn (`lexical`, `ollama` LLM pointwise, hoặc HuggingFace `cross-encoder`) để đẩy đoạn chính xác nhất lên Top-1.
-2. **Đánh giá 4 chỉ số chuẩn RAGAS (`src/production_rag/evaluator.py`):** Đo định lượng **Context Precision**, **Context Recall**, **Faithfulness**, **Answer Relevancy**, **Hit@1**, và **MRR**, so sánh trực tiếp Baseline vs Reranked (`compare-rerank`, có cờ `--llm-judge`).
-3. **Observability & Span Tracing (`src/production_rag/tracing.py`):** Đo chính xác độ trễ từng bước (`p50/p95`) lưu UTF-8 JSONL local và hỗ trợ đẩy sang Langfuse khi điền key trong `.env`.
-4. **Guardrails đa lớp (`src/production_rag/guardrails.py`):** Chặn fail-closed direct prompt injection, che PII/API key, vô hiệu hóa **indirect prompt injection** giấu trong `data/docs/vendor_memo.md`, và lọc citation giả.
+| Trụ cột | Nội dung thực hành | Mã nguồn |
+|---|---|---|
+| **1. Reranking 2 tầng** | Tầng 1 lấy rộng (`top_k=8` Hybrid RRF), làm sạch ngữ cảnh, rồi tầng 2 chấm điểm chính xác xuống `top_k=3` bằng `lexical` (cửa sổ khoảng cách từ ngắn nhất), `ollama` LLM pointwise, hoặc HuggingFace `cross-encoder`. | `src/production_rag/rerank.py` |
+| **2. Đánh giá 4 chỉ số chuẩn RAGAS** | Đo định lượng **Context Precision**, **Context Recall**, **Faithfulness**, **Answer Relevancy**, **Hit@1**, và **MRR**, so sánh Baseline vs Reranked (`compare-rerank`, hỗ trợ `--llm-judge`). | `src/production_rag/evaluator.py` |
+| **3. Observability & Span Tracing** | Đo chính xác độ trễ 6 span (`guardrail_input`, `retrieve_stage1`, `guardrail_context`, `rerank_stage2`, `generate`, `guardrail_output`) kèm thống kê `p50/p95` và xuất sang Langfuse. | `src/production_rag/tracing.py` |
+| **4. Guardrails đa lớp** | Chặn fail-closed direct prompt injection, che PII/secret (`sk-proj-*`, `pk-lf-*`, `sk-lf-*`, SSN, thẻ) trước khi ghi trace, lọc **indirect prompt injection** giấu trong `data/docs/vendor_memo.md`, và ép citation bám nguồn. | `src/production_rag/guardrails.py` |
 
 ---
 
@@ -38,8 +40,9 @@ make demo
 
 ---
 
-## 3. Chạy thật với Ollama trên Mac 16 GB RAM
+## 3. Chạy thật với Ollama, OpenAI, hoặc Langfuse
 
+### Cách A — Ollama Local trên Mac 16 GB RAM
 ```bash
 ollama serve
 ollama pull qwen2.5:3b
@@ -49,7 +52,7 @@ ollama pull nomic-embed-text
 Cấu hình `.env`:
 ```dotenv
 RAG_PROVIDER=ollama
-RAG_RERANKER=ollama
+RAG_RERANKER=lexical
 RAG_CHAT_MODEL=qwen2.5:3b
 RAG_EMBED_MODEL=nomic-embed-text
 OLLAMA_BASE_URL=http://127.0.0.1:11434
@@ -60,8 +63,26 @@ Chạy thực hành:
 make ingest
 .venv/bin/python -m production_rag ask "What is the TRIAL-HB-402 oral dosage and Week 24 endpoint?"
 .venv/bin/python -m production_rag ask "When does COURIER-MED-7 depart?"
-.venv/bin/python -m production_rag compare-rerank --reranker ollama --llm-judge
+.venv/bin/python -m production_rag compare-rerank --reranker lexical --llm-judge
 make traces
+```
+
+*(Tùy chọn HuggingFace Cross-Encoder: cài thêm `pip install -e ".[rerank]"` rồi dùng `--reranker cross-encoder`. Dùng `--reranker ollama` để chấm điểm rerank bằng LLM local.)*
+
+### Cách B — OpenAI (tự mặc định `gpt-4o-mini` + `text-embedding-3-small`)
+```dotenv
+RAG_PROVIDER=openai
+OPENAI_API_KEY=sk-proj-...
+# Tùy chọn ghi đè model:
+# RAG_CHAT_MODEL=gpt-4o-mini
+# RAG_EMBED_MODEL=text-embedding-3-small
+```
+
+### Cách C — Xuất trace sang Langfuse (tùy chọn)
+```dotenv
+LANGFUSE_HOST=http://127.0.0.1:3000
+LANGFUSE_PUBLIC_KEY=pk-lf-...
+LANGFUSE_SECRET_KEY=sk-lf-...
 ```
 
 ---
@@ -72,8 +93,9 @@ make traces
 make test
 ```
 
-* Không dùng `pickle` (lưu index UTF-8 JSON ghi nguyên tử `.index/hybrid_index.json`).
-* Chặn path traversal & vòng lặp symlink; không lưu secret trong mã nguồn.
+* Không dùng `pickle`: lưu hybrid index UTF-8 JSON ghi nguyên tử (`.index/hybrid_index.json`), tự kiểm tra khớp `provider`/`embed_model` khi truy vấn.
+* Chặn path traversal, symlink trỏ ra ngoài thư mục tài liệu, symlink trỏ file ẩn/đuôi lạ, broken symlink và vòng lặp symlink khi đọc `data/docs/`.
+* Che PII/secret toàn câu hỏi *trước khi* cắt `query_preview` trong JSONL/Langfuse; mọi key để trống trong `.env.example`, ẩn khỏi `repr(Settings)` và che trong thông báo lỗi / đầu ra LLM.
 
 ---
 

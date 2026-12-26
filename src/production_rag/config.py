@@ -18,17 +18,20 @@ class ConfigError(ValueError):
     """Raised when production RAG configuration is invalid."""
 
 
+class ProviderError(RuntimeError):
+    """Raised when an external LLM/embedding/reranker provider fails or is missing."""
+
+
 def _validate_url(raw: str, env_name: str) -> str:
     cleaned = raw.strip().rstrip("/")
     parsed = urlparse(cleaned)
-    if (
-        parsed.scheme not in {"http", "https"}
-        or not parsed.hostname
-        or parsed.username is not None
-        or parsed.password is not None
-    ):
+    if parsed.username is not None or parsed.password is not None:
         raise ConfigError(
-            f"Invalid {env_name}={raw!r}. Must be an http:// or https:// URL with host and no embedded credentials."
+            f"Invalid {env_name}: embedded URL credentials are not allowed (credentials redacted)."
+        )
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ConfigError(
+            f"Invalid {env_name}: must be an http:// or https:// URL with a valid host."
         )
     return cleaned
 
@@ -112,8 +115,12 @@ def load_settings(env_file: Path | None = None) -> Settings:
                 merged[k] = v
     merged.update(os.environ)
 
+    provider = (_get(merged, "RAG_PROVIDER", "fake") or "fake").lower()
+    default_chat = "gpt-4o-mini" if provider == "openai" else "qwen2.5:3b"
+    default_embed = "text-embedding-3-small" if provider == "openai" else "nomic-embed-text"
+
     return Settings(
-        provider=(_get(merged, "RAG_PROVIDER", "fake") or "fake").lower(),
+        provider=provider,
         docs_dir=Path(_get(merged, "RAG_DOCS_DIR") or "data/docs"),
         index_dir=Path(_get(merged, "RAG_INDEX_DIR") or ".index"),
         traces_file=Path(_get(merged, "RAG_TRACES_FILE") or "traces/rag_traces.jsonl"),
@@ -122,8 +129,8 @@ def load_settings(env_file: Path | None = None) -> Settings:
         top_k_final=_parse_int(merged, "RAG_TOP_K_FINAL", 3),
         timeout_seconds=_parse_float(merged, "RAG_TIMEOUT_SECONDS", 60.0),
         ollama_base_url=_get(merged, "OLLAMA_BASE_URL", "http://127.0.0.1:11434") or "http://127.0.0.1:11434",
-        chat_model=_get(merged, "RAG_CHAT_MODEL", "qwen2.5:3b") or "qwen2.5:3b",
-        embed_model=_get(merged, "RAG_EMBED_MODEL", "nomic-embed-text") or "nomic-embed-text",
+        chat_model=_get(merged, "RAG_CHAT_MODEL", default_chat) or default_chat,
+        embed_model=_get(merged, "RAG_EMBED_MODEL", default_embed) or default_embed,
         openai_api_key=_get(merged, "OPENAI_API_KEY") or None,
         openai_base_url=_get(merged, "OPENAI_BASE_URL") or None,
         langfuse_host=_get(merged, "LANGFUSE_HOST") or None,

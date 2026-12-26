@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from typing import Any, Protocol
 
 import httpx
+
+from production_rag.config import ProviderError
 
 _TOKEN_RE = re.compile(r"[\w]+(?:[.-][\w]+)*", re.UNICODE)
 _STOPWORDS = frozenset(
@@ -25,6 +28,29 @@ def _tokens(text: str) -> list[str]:
         for t in _TOKEN_RE.findall(text)
         if len(t) >= 2 and t.lower() not in _STOPWORDS
     ]
+
+
+def _min_window_span(tokens: list[str], targets: set[str]) -> int:
+    """Compute shortest contiguous token window covering every distinct target token."""
+    need = len(targets)
+    counts: dict[str, int] = {}
+    formed = 0
+    left = 0
+    best = len(tokens)
+    for right, tok in enumerate(tokens):
+        if tok in targets:
+            counts[tok] = counts.get(tok, 0) + 1
+            if counts[tok] == 1:
+                formed += 1
+        while formed == need:
+            best = min(best, right - left + 1)
+            ltok = tokens[left]
+            if ltok in targets:
+                counts[ltok] -= 1
+                if counts[ltok] == 0:
+                    formed -= 1
+            left += 1
+    return max(1, best)
 
 
 class Reranker(Protocol):
@@ -49,6 +75,8 @@ class NoOpReranker:
         *,
         top_k: int,
     ) -> list[dict[str, Any]]:
+        if top_k <= 0 or not candidates:
+            return []
         out: list[dict[str, Any]] = []
         for cand in candidates[:top_k]:
             item = dict(cand)
@@ -63,7 +91,7 @@ class LexicalInteractionReranker:
     Models three cross-encoder signals cheaply:
     1. Exact code / numeric token matches (e.g. TRIAL-HB-402, SAE-REPORT-24H, 25, 24).
     2. Adjacent bigram phrase overlap between query and passage.
-    3. Minimum token span proximity (density of query terms occurring close together).
+    3. Minimum token span proximity (shortest sliding window covering all matched query terms).
     """
 
     name = "lexical"
@@ -75,6 +103,8 @@ class LexicalInteractionReranker:
         *,
         top_k: int,
     ) -> list[dict[str, Any]]:
+        if top_k <= 0 or not candidates:
+            return []
         q_toks = _tokens(query)
         q_set = set(q_toks)
         q_bigrams = set(zip(q_toks, q_toks[1:]))
@@ -95,12 +125,11 @@ class LexicalInteractionReranker:
             d_bigrams = set(zip(d_toks, d_toks[1:]))
             bigram_score = (len(q_bigrams & d_bigrams) / len(q_bigrams)) if q_bigrams else 0.0
 
-            # 3. Term proximity bonus (how tightly matched query tokens cluster in the passage)
-            positions = [idx for idx, tok in enumerate(d_toks) if tok in q_set]
-            if len(positions) >= 2:
-                span = max(1, positions[-1] - positions[0])
-                proximity = min(1.0, len(matched) / (span + 1.0))
-            elif len(positions) == 1:
+            # 3. Minimum sliding-window proximity covering all distinct matched query tokens
+            if len(matched) >= 2:
+                span = _min_window_span(d_toks, matched)
+                proximity = min(1.0, len(matched) / float(span))
+            elif len(matched) == 1:
                 proximity = 0.25
             else:
                 proximity = 0.0
@@ -132,26 +161,33 @@ class OllamaLLMReranker:
         *,
         top_k: int,
     ) -> list[dict[str, Any]]:
+        if top_k <= 0 or not candidates:
+            return []
         scored: list[dict[str, Any]] = []
         with httpx.Client(base_url=self.base_url, timeout=self.timeout) as client:
             for cand in candidates:
                 prompt = (
-                    "Rate how directly the passage answers the question on a scale from 0.0 to 1.0.\n"
-                    'Respond with JSON ONLY: {"score": <float between 0.0 and 1.0>}\n\n'
-                    f"Question: {query}\nPassage: {cand.get('text', '')[:600]}"
+                    "Rate how directly the passage answers the question on a decimal scale from 0.0 to 1.0.\n"
+                    'Respond ONLY with a JSON object having numeric key "score".\n\n'
+                    f"Question: {query}\nPassage: {str(cand.get('text') or '')[:600]}"
                 )
+                fallback = float(cand.get("stage1_score") or 0.0)
                 try:
                     resp = client.post(
                         "/api/generate",
                         json={"model": self.model, "prompt": prompt, "stream": False, "format": "json"},
                     )
                     resp.raise_for_status()
-                    raw = resp.json().get("response", "{}")
+                    body = resp.json()
+                    raw = body.get("response", "{}") if isinstance(body, dict) else "{}"
                     parsed = json.loads(raw)
-                    val = float(parsed.get("score", 0.0))
-                    val = max(0.0, min(1.0, val))
+                    if not isinstance(parsed, dict) or "score" not in parsed or isinstance(parsed["score"], bool):
+                        val = fallback
+                    else:
+                        candidate_val = float(parsed["score"])
+                        val = max(0.0, min(1.0, candidate_val)) if math.isfinite(candidate_val) else fallback
                 except (httpx.HTTPError, ValueError, TypeError):
-                    val = float(cand.get("stage1_score") or 0.0)
+                    val = fallback
                 item = dict(cand)
                 item["rerank_score"] = round(val, 5)
                 scored.append(item)
@@ -168,7 +204,7 @@ class CrossEncoderReranker:
         try:
             from sentence_transformers import CrossEncoder
         except ImportError as exc:
-            raise RuntimeError(
+            raise ProviderError(
                 "CrossEncoderReranker requires `sentence-transformers`. Install via `pip install -e '.[rerank]'`."
             ) from exc
         self._model = CrossEncoder(model_name)
@@ -180,7 +216,7 @@ class CrossEncoderReranker:
         *,
         top_k: int,
     ) -> list[dict[str, Any]]:
-        if not candidates:
+        if top_k <= 0 or not candidates:
             return []
         pairs = [(query, str(c.get("text") or "")) for c in candidates]
         scores = self._model.predict(pairs)

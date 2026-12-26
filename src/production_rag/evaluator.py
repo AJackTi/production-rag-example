@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -53,7 +54,7 @@ def evaluate_single_turn(
     settings: Settings | None = None,
     use_llm_judge: bool = False,
 ) -> TurnEvalResult:
-    """Compute RAGAS-style 4 metrics + Hit@1/MRR deterministically (with optional LLM judge)."""
+    """Compute RAGAS-style 4 metrics + Hit@1/MRR deterministically (with optional Ollama LLM judge)."""
     # 1. Context Precision (Average Precision of expected_source across retrieved ranks)
     rel_flags = [1 if str(c.get("source") or "") == expected_source else 0 for c in contexts]
     precisions: list[float] = []
@@ -84,7 +85,7 @@ def evaluate_single_turn(
     answer_relevancy = (len(ans_toks & intent_toks) / max(1, len(q_toks))) if ans_toks else 0.0
     answer_relevancy = min(1.0, answer_relevancy)
 
-    # Optional real LLM-as-a-Judge refinement for Faithfulness & Answer Relevancy when Ollama/OpenAI active
+    # Optional real LLM-as-a-Judge refinement for Faithfulness & Answer Relevancy when Ollama is active
     if use_llm_judge and settings is not None and settings.provider == "ollama":
         verdict = _ollama_judge(question, answer, contexts, settings)
         if verdict is not None:
@@ -108,11 +109,13 @@ def _ollama_judge(
     settings: Settings,
 ) -> dict[str, float] | None:
     ctx_text = "\n".join(str(c.get("text") or "")[:400] for c in contexts[:3])
+    # Deliberately avoid literal numeric templates (e.g., `0.0`) so small 3B models do not anchor on 0.0
     prompt = (
-        "Score the RAG answer on two metrics between 0.0 and 1.0:\n"
-        "- faithfulness: are all factual claims supported strictly by Context?\n"
-        "- answer_relevancy: does the answer directly address Question?\n"
-        'Return JSON ONLY: {"faithfulness": 0.0, "answer_relevancy": 0.0}\n\n'
+        "You are an impartial RAG evaluator. Grade the Answer using Question and Context.\n"
+        "Assign decimal scores between 0 and 1:\n"
+        "- faithfulness: 1 if all factual claims in Answer are directly supported by Context; lower if unsupported.\n"
+        "- answer_relevancy: 1 if Answer directly and accurately answers Question; lower if off-topic.\n"
+        'Respond ONLY with a valid JSON object containing numeric keys "faithfulness" and "answer_relevancy".\n\n'
         f"Question: {question}\nContext:\n{ctx_text}\n\nAnswer: {answer}"
     )
     try:
@@ -122,10 +125,24 @@ def _ollama_judge(
                 json={"model": settings.chat_model, "prompt": prompt, "stream": False, "format": "json"},
             )
             resp.raise_for_status()
-            parsed = json.loads(resp.json().get("response", "{}"))
-            f_val = max(0.0, min(1.0, float(parsed.get("faithfulness", 0.0))))
-            r_val = max(0.0, min(1.0, float(parsed.get("answer_relevancy", 0.0))))
-            return {"faithfulness": f_val, "answer_relevancy": r_val}
+            body = resp.json()
+            raw = body.get("response", "{}") if isinstance(body, dict) else "{}"
+            parsed = json.loads(raw)
+            if not isinstance(parsed, dict):
+                return None
+            if "faithfulness" not in parsed or "answer_relevancy" not in parsed:
+                return None
+            raw_f, raw_r = parsed["faithfulness"], parsed["answer_relevancy"]
+            if isinstance(raw_f, bool) or isinstance(raw_r, bool):
+                return None
+            f_val = float(raw_f)
+            r_val = float(raw_r)
+            if not (math.isfinite(f_val) and math.isfinite(r_val)):
+                return None
+            return {
+                "faithfulness": max(0.0, min(1.0, f_val)),
+                "answer_relevancy": max(0.0, min(1.0, r_val)),
+            }
     except (httpx.HTTPError, ValueError, TypeError):
         return None
 

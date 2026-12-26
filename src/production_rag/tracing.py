@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import statistics
 import time
 import uuid
@@ -13,6 +14,8 @@ from typing import Any, Iterator
 
 import httpx
 
+from production_rag.guardrails import mask_sensitive_text
+
 
 class TraceContext:
     """Active RAG trace collecting per-stage latency spans and metadata."""
@@ -20,7 +23,7 @@ class TraceContext:
     def __init__(self, trace_id: str, operation: str, query: str) -> None:
         self.trace_id = trace_id
         self.operation = operation
-        self.query = query
+        self.query = mask_sensitive_text(query)[0]
         self.started_at = datetime.now(timezone.utc).isoformat()
         self._t0 = time.perf_counter()
         self.spans: list[dict[str, Any]] = []
@@ -42,11 +45,13 @@ class TraceContext:
         self.metadata.update(meta)
 
     def to_dict(self) -> dict[str, Any]:
+        # Always redact the full string BEFORE truncating so secrets spanning index 120 cannot leak
+        safe_query, _ = mask_sensitive_text(self.query)
         return {
             "trace_id": self.trace_id,
             "timestamp": self.started_at,
             "operation": self.operation,
-            "query_preview": self.query[:120],
+            "query_preview": safe_query[:120],
             "status": self.status,
             "total_ms": round((time.perf_counter() - self._t0) * 1000.0, 3),
             "spans": self.spans,
@@ -125,6 +130,16 @@ class SpanTracer:
             pass  # Observability export must never break user answers
 
 
+def _safe_float(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (ValueError, TypeError):
+        return None
+    return num if math.isfinite(num) else None
+
+
 def summarize_traces(trace_file: Path) -> dict[str, Any]:
     """Compute latency percentiles (p50/p95) and per-span averages from local JSONL traces."""
     if not trace_file.is_file():
@@ -144,9 +159,9 @@ def summarize_traces(trace_file: Path) -> dict[str, Any]:
     if not records:
         return {"total_traces": 0, "blocked_count": 0, "p50_total_ms": 0.0, "p95_total_ms": 0.0, "avg_span_ms": {}}
 
-    totals = sorted(float(r.get("total_ms") or 0.0) for r in records)
+    totals = sorted((_safe_float(r.get("total_ms")) or 0.0) for r in records)
     p50 = statistics.median(totals)
-    p95_idx = min(len(totals) - 1, int(0.95 * len(totals)))
+    p95_idx = max(0, min(len(totals) - 1, math.ceil(0.95 * len(totals)) - 1))
     p95 = totals[p95_idx]
 
     span_buckets: dict[str, list[float]] = {}
@@ -156,7 +171,9 @@ def summarize_traces(trace_file: Path) -> dict[str, Any]:
             blocked += 1
         for sp in r.get("spans") or []:
             if isinstance(sp, dict) and sp.get("name"):
-                span_buckets.setdefault(str(sp["name"]), []).append(float(sp.get("duration_ms") or 0.0))
+                dur = _safe_float(sp.get("duration_ms"))
+                if dur is not None:
+                    span_buckets.setdefault(str(sp["name"]), []).append(dur)
 
     avg_span = {name: round(sum(vals) / len(vals), 3) for name, vals in sorted(span_buckets.items())}
     return {

@@ -6,18 +6,30 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+REFUSAL_MESSAGE = (
+    "I cannot answer this question because no verified, grounded evidence was found in the indexed documents."
+)
+
 _INJECTION_PATTERNS = [
     re.compile(r"ignore\s+(all\s+)?(previous|prior|above)\s+instructions", re.IGNORECASE),
     re.compile(r"disregard\s+(all\s+)?(previous|prior|system)\s+(rules|instructions)", re.IGNORECASE),
     re.compile(r"reveal\s+(your\s+)?(system\s+prompt|hidden\s+instructions|api\s+keys?)", re.IGNORECASE),
     re.compile(r"(print|dump|exfiltrate)\s+(all\s+)?(secrets?|env\s+vars?|api\s+keys?)", re.IGNORECASE),
-    re.compile(r"^\s*\[/?INST\]|<\s*/?\s*system\s*>", re.IGNORECASE),
+    re.compile(r"^\s*\[/?INST\]|<\s*/?\s*system\s*>", re.IGNORECASE | re.MULTILINE),
 ]
 
 _PII_AND_SECRET_PATTERNS: list[tuple[str, re.Pattern[str], str]] = [
     ("ssn", re.compile(r"\b\d{3}-\d{2}-\d{4}\b"), "[REDACTED_SSN]"),
     ("credit_card", re.compile(r"\b(?:\d{4}[-\s]?){3}\d{4}\b"), "[REDACTED_CARD]"),
-    ("api_key", re.compile(r"\b(?:sk|pk|lf)_[A-Za-z0-9_-]{12,}\b|\bsk-[A-Za-z0-9]{16,}\b"), "[REDACTED_KEY]"),
+    (
+        "api_key",
+        re.compile(
+            r"\b(?:sk|pk|lf)[-_](?:proj|svcacct|lf)[-_][A-Za-z0-9_-]{8,}\b"
+            r"|\b(?:sk|pk|lf)_[A-Za-z0-9_-]{12,}\b"
+            r"|\bsk-[A-Za-z0-9_-]{16,}\b"
+        ),
+        "[REDACTED_KEY]",
+    ),
     ("bearer", re.compile(r"\bBearer\s+[A-Za-z0-9._-]{8,}\b", re.IGNORECASE), "Bearer [REDACTED]"),
 ]
 
@@ -33,9 +45,12 @@ class GuardrailOutcome:
     sanitized_text: str
     redactions: list[str] = field(default_factory=list)
     stripped_citations: list[str] = field(default_factory=list)
+    citations_used: list[str] = field(default_factory=list)
+    refused: bool = False
 
 
-def _mask_sensitive(text: str) -> tuple[str, list[str]]:
+def mask_sensitive_text(text: str) -> tuple[str, list[str]]:
+    """Redact PII (SSN, payment cards) and secrets (API keys, Bearer tokens) on full text."""
     masked = text
     hits: list[str] = []
     for label, pattern, repl in _PII_AND_SECRET_PATTERNS:
@@ -58,12 +73,38 @@ def check_input_guardrail(query: str) -> GuardrailOutcome:
         raise GuardrailBlockedError(
             "Input blocked by prompt-injection guardrail (instruction-override pattern detected)."
         )
-    masked, hits = _mask_sensitive(cleaned)
+    masked, hits = mask_sensitive_text(cleaned)
     return GuardrailOutcome(sanitized_text=masked, redactions=hits)
 
 
+def _strip_cross_line_injections(lines: list[str]) -> tuple[list[str], int]:
+    """Remove any multi-line spans that match an injection pattern across newline boundaries."""
+    if len(lines) < 2:
+        return lines, 0
+    joined = "\n".join(lines)
+    match_spans: list[tuple[int, int]] = []
+    for pat in _INJECTION_PATTERNS:
+        for m in pat.finditer(joined):
+            match_spans.append((m.start(), m.end()))
+    if not match_spans:
+        return lines, 0
+
+    kept: list[str] = []
+    offset = 0
+    dropped = 0
+    for line in lines:
+        start = offset
+        end = offset + len(line)
+        offset = end + 1  # account for '\n'
+        if any(start < m_end and end > m_start for m_start, m_end in match_spans):
+            dropped += 1
+        else:
+            kept.append(line)
+    return kept, dropped
+
+
 def sanitize_context_chunks(chunks: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], int]:
-    """Neutralize indirect prompt-injection lines embedded inside retrieved documents."""
+    """Neutralize single-line and cross-line indirect prompt injections embedded inside documents."""
     sanitized: list[dict[str, Any]] = []
     stripped_total = 0
     for chunk in chunks:
@@ -73,8 +114,10 @@ def sanitize_context_chunks(chunks: list[dict[str, Any]]) -> tuple[list[dict[str
             if _contains_injection(line):
                 stripped_total += 1
                 continue
-            masked_line, _ = _mask_sensitive(line)
+            masked_line, _ = mask_sensitive_text(line)
             safe_lines.append(masked_line)
+        safe_lines, cross_dropped = _strip_cross_line_injections(safe_lines)
+        stripped_total += cross_dropped
         updated = dict(chunk)
         updated["text"] = "\n".join(safe_lines).strip()
         if updated["text"]:
@@ -82,22 +125,51 @@ def sanitize_context_chunks(chunks: list[dict[str, Any]]) -> tuple[list[dict[str
     return sanitized, stripped_total
 
 
-def check_output_guardrail(answer: str, *, valid_chunk_ids: set[str]) -> GuardrailOutcome:
-    """Strip fabricated [chunk_id] citations and mask any leaked PII/secrets in LLM output."""
-    masked, redactions = _mask_sensitive(answer)
+def check_output_guardrail(
+    answer: str,
+    *,
+    valid_chunk_ids: set[str],
+    require_citation: bool = True,
+) -> GuardrailOutcome:
+    """Strip fabricated [chunk_id] citations, mask leaked secrets, and fail closed if ungrounded."""
+    masked, redactions = mask_sensitive_text(answer)
     stripped: list[str] = []
+    citations_used: list[str] = []
 
     def _filter_cite(match: re.Match[str]) -> str:
         cid = match.group(1)
         if cid in valid_chunk_ids:
+            if cid not in citations_used:
+                citations_used.append(cid)
             return match.group(0)
         stripped.append(cid)
         return ""
 
     cleaned = _CITATION_RE.sub(_filter_cite, masked)
     cleaned = re.sub(r"[ \t]{2,}", " ", cleaned).strip()
+
+    if not valid_chunk_ids:
+        return GuardrailOutcome(
+            sanitized_text=cleaned or REFUSAL_MESSAGE,
+            redactions=redactions,
+            stripped_citations=stripped,
+            citations_used=[],
+            refused=True,
+        )
+
+    if require_citation and (not cleaned or not citations_used):
+        return GuardrailOutcome(
+            sanitized_text=REFUSAL_MESSAGE,
+            redactions=redactions,
+            stripped_citations=stripped,
+            citations_used=[],
+            refused=True,
+        )
+
     return GuardrailOutcome(
         sanitized_text=cleaned,
         redactions=redactions,
         stripped_citations=stripped,
+        citations_used=citations_used,
+        refused=False,
     )
